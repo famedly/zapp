@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: 2026 Famedly GmbH (info@famedly.com)
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Default values of zapp. Every object is named after the release.
+
+image:
+  # Built by famedly/zapp (.github/workflows/rust-image.yml) into its Harbor
+  # project, for amd64 and arm64.
+  repository: registry.famedly.net/zapp/zapp
+  # Required: vX.Y.Z for a release, next@sha256:<digest> for a build of
+  # next, pr-<number> for a pull request.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+zitadel:
+  # Required: Zitadel's public URL, which is also the audience of zapp's
+  # token requests, e.g. https://auth.famedly.dev.
+  url: ""
+  # Required: the JSON key of the machine user zapp acts as. It must be an
+  # IAM_OWNER when a grant has instance_roles.
+  keySecret:
+    name: ""
+    key: ""
+
+# The organisation every grant creates its accounts in, read from a
+# ConfigMap at pod start, e.g. zitadel-operator's output of the first
+# organisation (FamedlyOrganization spec.configMapRef). The pod waits for it.
+organization:
+  configMap:
+    name: ""
+    key: ZITADEL_ORG_ID
+
+# zapp.toml (docs/configuration.md).
+config:
+  # Audience the clients' tokens must carry.
+  audience: zapp
+  # Credential lifetime when a grant sets none.
+  defaultDuration: 24h
+  # Prefix of the service accounts and projects it creates.
+  accountPrefix: zapp/
+  # Seconds for discovery, introspection and JWKS requests.
+  timeoutSecs: 10
+
+# Grants, first match wins: {pattern, duration?, instance_roles?}, keys as in
+# zapp.toml. instance_roles need an exact pattern.
+grants: []
+
+# Optional: a CA bundle (PEM) to trust instead of the image's, for a Zitadel
+# or issuers signed by a private CA.
+trust:
+  configMap:
+    name: ""
+    key: ca.crt
+
+# https://<host><path>, the prefix stripped. Account Discovery reaches a data
+# cluster's zapp at its service account issuer's host under /zapp/.
+httpRoute:
+  enabled: true
+  # Required when enabled, e.g. k8s.data-1.hcloud.famedly.dev.
+  host: ""
+  path: /zapp/
+  parentRefs:
+    - name: public
+      namespace: gateway
+      sectionName: https
+
+# Image of the init container that fills in the organisation ID; any image
+# with sh and sed.
+renderImage: alpine:3.22
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 64Mi

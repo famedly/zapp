@@ -1,0 +1,37 @@
+<!--
+SPDX-FileCopyrightText: 2026 Famedly GmbH (info@famedly.com)
+
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+
+# Working in this repository
+
+Read `docs/how-it-works.md` first: the trust model decides what zapp may do.
+
+This repository's line is `next`. `main` and `dev` belong to famedly/zapp#1;
+change them only there.
+
+Before you claim something works, run the checks in `docs/development.md` inside
+`nix develop`. A change to the chart or to how zapp talks to Zitadel also needs
+`tests/cluster` (Tilt against platform-gitops' local kind environment), and
+platform-gitops' `local/smoke.sh` must pass.
+
+The chart lives in `deploy/chart`, so code and chart change in the same pull
+request. `chart.yml` is hand-written; the other workflows are generated from
+`flake.nix` by famedly/engineering-standards (`nix run .#filegen-activate`).
+
+## Invariants
+
+- **Accounts are recognised by `origin` metadata, projects by `creator.*`
+  metadata**, never by name or membership, which the account itself can change
+  (docs/how-it-works.md, "Trust model").
+- **`instance_roles` only on grants for an exact issuer.** They reach across
+  every organisation.
+- **The binary carries its commit** (`build.rs`, `GIT_COMMIT_HASH`) for the AGPL
+  source link: builds outside git pass it in.
+- **Production patterns are `https://`.** `http://` exists for local tests.
+
+## Writing
+
+- Comments explain the why in one line.
+- Docs are for people: short sentences, tables, one place per fact.

@@ -1,0 +1,70 @@
+name: Chart
+
+# Lints every chart under deploy/chart by the rules of famedly/platform-charts
+# (helm lint --strict, then helm template, both with ci/lint-values.yaml when
+# the chart ships one) and publishes it to this repository's Harbor project,
+# oci://registry.famedly.net/zapp/charts/<chart>:
+#   pull request, next        <Chart.yaml version>-<branch>.<short sha>
+#   release tag vX.Y.Z        X.Y.Z
+# Pushing needs the project's robot account: repository
+# variable REGISTRY_USER and secret REGISTRY_PASSWORD. Without them the charts
+# are only linted.
+
+on:
+  push:
+    branches: [next]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chart-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: oci://registry.famedly.net/zapp/charts
+  REGISTRY_USER: ${{ vars.REGISTRY_USER }}
+
+jobs:
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint and render
+        run: |
+          for chart in deploy/chart/*/; do
+            values=""
+            if [ -f "$chart/ci/lint-values.yaml" ]; then values="--values $chart/ci/lint-values.yaml"; fi
+            echo "==> $chart"
+            # shellcheck disable=SC2086 # empty or one --values pair
+            helm lint --strict $values "$chart"
+            # shellcheck disable=SC2086
+            helm template test-release $values "$chart" >/dev/null
+          done
+
+      - name: Publish
+        env:
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          if [ -z "$REGISTRY_USER" ]; then
+            echo "::notice::vars.REGISTRY_USER is not set: linted, not pushed"
+            exit 0
+          fi
+          printf '%s' "$REGISTRY_PASSWORD" | helm registry login registry.famedly.net -u "$REGISTRY_USER" --password-stdin
+          out="$(mktemp -d)"
+          for chart in deploy/chart/*/; do
+            name="$(sed -n 's/^name:[[:space:]]*//p' "$chart/Chart.yaml" | head -n 1)"
+            case "$GITHUB_REF" in
+              refs/tags/v*) version="${GITHUB_REF_NAME#v}" ;;
+              *)
+                version="$(sed -n 's/^version:[[:space:]]*//p' "$chart/Chart.yaml" | head -n 1)"
+                version="$version-$(printf '%s' "$BRANCH" | sed 's/[^A-Za-z0-9-]/-/g').${GITHUB_SHA::7}" ;;
+            esac
+            helm package "$chart" --version "$version" --destination "$out"
+            helm push "$out/$name-$version.tgz" "$REGISTRY"
+            echo "Pushed \`$REGISTRY/$name:$version\`" >> "$GITHUB_STEP_SUMMARY"
+          done

@@ -38,16 +38,6 @@
       packages = {
         zapp = mkZapp pkgs.pkgsStatic.rustPlatform;
         default = config.packages.zapp;
-
-        docker-image = pkgs.dockerTools.buildLayeredImage {
-          name = "zapp";
-          tag = "latest";
-
-          config = {
-            Entrypoint = [ (pkgs.lib.getExe config.packages.zapp) ];
-            ExposedPorts."8080/tcp" = { };
-          };
-        };
       };
     };
 }

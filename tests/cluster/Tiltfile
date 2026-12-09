@@ -1,0 +1,86 @@
+# SPDX-FileCopyrightText: 2026 Famedly GmbH (info@famedly.com)
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Inner loop against the kind environment of famedly/platform-gitops (run its
+# `local/up.sh` first, see tests/cluster/README.md): the Flux HelmRelease
+# identity-zapp in the kind cluster control or data-1 gets this checkout's
+# image and chart, keeping the values of platform-gitops/apps/identity/local.
+#
+# The OCIRepository and HelmRelease leave gitops' reconciliation through the
+# annotation kustomize.toolkit.fluxcd.io/reconcile=disabled, not by suspending:
+# a suspended Kustomization would be resumed by its parent at the next
+# reconcile. `tilt down` removes the annotation, and platform-gitops' state
+# returns.
+
+# wait-for-release.sh waits up to five minutes, far beyond Tilt's default of 30 seconds.
+update_settings(k8s_upsert_timeout_secs=330)
+
+allow_k8s_contexts(["kind-control", "kind-data-1"])
+if k8s_context() not in ["kind-control", "kind-data-1"]:
+    fail("run against a kind cluster: tilt up --context kind-control (or kind-data-1)")
+
+root = "../.."
+chart = root + "/deploy/chart/zapp"
+image = "registry.famedly.net/zapp/zapp"
+namespace = "identity"
+release = "identity-zapp"
+# Where the host pushes to the local registry (platform-gitops local/lib.sh);
+# the OCIRepository pulls the same artifact as famedly-zot:5050.
+registry = "localhost:5050/zapp/charts"
+
+# Built like platform-gitops' local/images.sh builds it: with its
+# local/rust.Dockerfile, from the host's crate cache, with the commit build.rs
+# would read from git. Tilt loads the image into the kind cluster itself
+# (`kind load`): no push.
+platform_gitops = os.getenv("PLATFORM_GITOPS_DIR", root + "/../platform-gitops")
+custom_build(
+    image,
+    " ".join([
+        "docker buildx build --load",
+        "-f " + platform_gitops + "/local/rust.Dockerfile",
+        "--build-context cargo=$HOME/.cargo/registry",
+        "--build-arg BIN=zapp --build-arg WORKDIR=/app",
+        "--build-arg GIT_COMMIT_HASH=$(git -C " + root + " rev-parse HEAD)",
+        "-t $EXPECTED_REF",
+        root,
+    ]),
+    deps=[root + "/src", root + "/build.rs", root + "/Cargo.toml", root + "/Cargo.lock"],
+)
+
+kubectl = "kubectl -n " + namespace
+objects = "ocirepository/" + release + " helmrelease/" + release
+
+k8s_custom_deploy(
+    "zapp",
+    apply_cmd=" && ".join([
+        "set -e",
+        kubectl + " annotate " + objects + " --overwrite kustomize.toolkit.fluxcd.io/reconcile=disabled >&2",
+        "version=0.1.0-tilt.$(date +%s)",
+        "out=$(mktemp -d)",
+        "helm package " + chart + " --version $version --destination $out >&2",
+        "helm push $out/zapp-$version.tgz oci://" + registry + " --plain-http >&2",
+        "rm -rf $out",
+        kubectl + " patch ocirepository " + release + " --type merge " +
+        "-p '{\"spec\":{\"ref\":{\"tag\":\"'$version'\"}}}' >&2",
+        # The image exists only on the node, so never pull it.
+        kubectl + " patch helmrelease " + release + " --type merge " +
+        "-p '{\"spec\":{\"values\":{\"image\":{\"repository\":\"'${TILT_IMAGE_0%:*}'\"," +
+        "\"tag\":\"'${TILT_IMAGE_0##*:}'\",\"pullPolicy\":\"IfNotPresent\"}}}}' >&2",
+        "t=$(date +%s)",
+        kubectl + " annotate ocirepository " + release + " --overwrite reconcile.fluxcd.io/requestedAt=$t >&2",
+        kubectl + " annotate helmrelease " + release + " --overwrite reconcile.fluxcd.io/requestedAt=$t >&2",
+        "sh " + root + "/tests/cluster/wait-for-release.sh " + namespace + " " + release + " $version >&2",
+        kubectl + " get pod -l app.kubernetes.io/instance=" + release + " -o yaml",
+    ]),
+    # Back to platform-gitops: the Kustomization reapplies the OCIRepository
+    # and the HelmRelease as committed. Requested without waiting for it (tilt
+    # down would kill the wait).
+    delete_cmd=kubectl + " annotate " + objects + " kustomize.toolkit.fluxcd.io/reconcile- && " +
+               "kubectl -n flux-system annotate kustomization identity-zapp --overwrite " +
+               "reconcile.fluxcd.io/requestedAt=$(date +%s)",
+    deps=[chart],
+    image_deps=[image],
+)
+
+k8s_resource("zapp", labels=["zapp"])
