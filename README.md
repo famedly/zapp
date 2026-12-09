@@ -9,6 +9,11 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 Issuer-based self-service provisioning of [Zitadel](https://zitadel.com/)
 projects.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/system-overview-dark.png">
+  <img src="docs/images/system-overview.png" alt="A client presents a token of its own issuer to zapp. zapp verifies the token at that issuer and creates a project and a service account in Zitadel. The client gets a credential for it and uses Zitadel itself.">
+</picture>
+
 A client proves ownership of an issuer URL using a **JWT** bearer token. zapp
 extracts the issuer from the token's `iss` claim and fetches
 `{issuer}/.well-known/openid-configuration`. The metadata decides how the token

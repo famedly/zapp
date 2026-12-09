@@ -18,5 +18,7 @@ path = [
   "treefmt.toml",
   "rustfmt.toml",
   ".direnv/*",
+  # Exported from docs/diagrams/gen.py.
+  "docs/images/*.png",
 ]
 precedence = "aggregate"
