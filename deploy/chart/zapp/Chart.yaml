@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 Famedly GmbH (info@famedly.com)
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+apiVersion: v2
+name: zapp
+description: >-
+  zapp next to a Zitadel: clients that prove a granted service account issuer
+  get a service account and project in Zitadel and a short-lived credential
+  for it. Installed once per Zitadel, by the identity unit.
+type: application
+version: 0.1.0
+appVersion: 0.1.0
+home: https://github.com/famedly/zapp
+sources:
+  - https://github.com/famedly/zapp
+keywords:
+  - zitadel
+  - provisioning
+maintainers:
+  - name: Famedly GmbH
+    email: info@famedly.com
+annotations:
+  registry.famedly.net: zapp/charts

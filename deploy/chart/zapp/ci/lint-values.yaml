@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 Famedly GmbH (info@famedly.com)
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+image:
+  tag: next
+zitadel:
+  url: https://auth.example.com
+  keySecret:
+    name: identity-admin
+    key: identity-admin.json
+organization:
+  configMap:
+    name: identity-admin-org
+grants:
+  - pattern: https://k8s.global.example.com
+    duration: 12h
+    instance_roles: [IAM_OWNER_VIEWER]
+httpRoute:
+  host: k8s.data-1.example.com

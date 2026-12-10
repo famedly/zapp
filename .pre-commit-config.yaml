@@ -6,6 +6,8 @@
 #
 # Regenerate with `nix run .#filegen-activate`.
 
+%YAML 1.1
+---
 repos:
 - hooks:
   - id: check-added-large-files

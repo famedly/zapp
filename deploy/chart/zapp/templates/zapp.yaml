@@ -1,0 +1,209 @@
+{{/* SPDX-FileCopyrightText: 2026 Famedly GmbH (info@famedly.com)
+
+SPDX-License-Identifier: AGPL-3.0-or-later
+*/}}
+{{- $name := include "zapp.fullname" . }}
+{{- $c := .Values.config }}
+{{- $z := .Values.zitadel }}
+{{- $t := .Values.trust.configMap }}
+{{- $url := required "zitadel.url is required: Zitadel's public URL" $z.url | trimSuffix "/" }}
+# zapp.toml; the init container replaces __ORG_ID__ with the organisation's ID.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "zapp.labels" . | nindent 4 }}
+data:
+  zapp.toml: |
+    listen = "[::]:8080"
+
+    [zitadel]
+    url = {{ $url | toJson }}
+    key_file = "/var/run/secrets/zitadel/key.json"
+    account_prefix_https = {{ $c.accountPrefix | toJson }}
+    default_duration = {{ $c.defaultDuration | toJson }}
+
+    [verification]
+    audience = {{ $c.audience | toJson }}
+    timeout_secs = {{ int $c.timeoutSecs }}
+    {{- range .Values.grants }}
+
+    [[grants]]
+    pattern = {{ required "grants[].pattern is required" .pattern | toJson }}
+    org_id = "__ORG_ID__"
+    {{- with .duration }}
+    duration = {{ . | toJson }}
+    {{- end }}
+    {{- with .instance_roles }}
+    instance_roles = {{ . | toJson }}
+    {{- end }}
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "zapp.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "zapp.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "zapp.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ toJson (list $c .Values.grants $url) | sha256sum | trunc 16 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # The organisation's ID; the pod waits until the ConfigMap exists.
+        - name: render-config
+          image: {{ .Values.renderImage | quote }}
+          command:
+            - sh
+            - -c
+            - sed "s|__ORG_ID__|$ORG_ID|g" /etc/zapp/template/zapp.toml > /etc/zapp/config/zapp.toml
+          env:
+            - name: ORG_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ required "organization.configMap.name is required: the ConfigMap with the organisation's ID" .Values.organization.configMap.name }}
+                  key: {{ .Values.organization.configMap.key }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: template
+              mountPath: /etc/zapp/template
+            - name: config
+              mountPath: /etc/zapp/config
+      containers:
+        - name: zapp
+          image: {{ printf "%s:%s" .Values.image.repository (required "image.tag is required: the zapp image tag" .Values.image.tag) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Appended to the image's entrypoint, the binary.
+          args: ["/etc/zapp/config/zapp.toml"]
+          {{- if $t.name }}
+          env:
+            - name: SSL_CERT_FILE
+              value: /etc/zapp/trust/ca.crt
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/zapp/config
+              readOnly: true
+            - name: zitadel-key
+              mountPath: /var/run/secrets/zitadel
+              readOnly: true
+            {{- if $t.name }}
+            - name: trust
+              mountPath: /etc/zapp/trust
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: template
+          configMap:
+            name: {{ $name }}
+        - name: config
+          emptyDir:
+            medium: Memory
+        - name: zitadel-key
+          secret:
+            secretName: {{ required "zitadel.keySecret.name is required: the Secret with zapp's Zitadel key" $z.keySecret.name }}
+            items:
+              - key: {{ required "zitadel.keySecret.key is required" $z.keySecret.key }}
+                path: key.json
+        {{- if $t.name }}
+        - name: trust
+          configMap:
+            name: {{ $t.name }}
+            items:
+              - key: {{ $t.key }}
+                path: ca.crt
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "zapp.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "zapp.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+{{- with .Values.httpRoute }}
+{{- if .enabled }}
+{{- if or (not (hasPrefix "/" .path)) (not (hasSuffix "/" .path)) }}
+{{- fail "httpRoute.path must start and end with a slash, e.g. /zapp/" }}
+{{- end }}
+---
+# https://<host><path>, the prefix stripped.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "zapp.labels" $ | nindent 4 }}
+spec:
+  parentRefs:
+    {{- toYaml .parentRefs | nindent 4 }}
+  hostnames:
+    - {{ required "httpRoute.host is required when httpRoute.enabled" .host | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ .path | quote }}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+      backendRefs:
+        - name: {{ $name }}
+          port: 8080
+{{- end }}
+{{- end }}

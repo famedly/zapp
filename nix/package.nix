@@ -24,6 +24,13 @@
 
           cargoLock.lockFile = ../Cargo.lock;
 
+          # aws-lc-sys (rustls' crypto) builds its C part with CMake, from its
+          # own sources rather than a system library.
+          nativeBuildInputs = [ pkgs.cmake ];
+          preBuild = ''
+            export AWS_LC_SYS_USE_SYSTEM=0
+          '';
+
           # ensure that the flake is always built from a clean tree, so
           # the binary contains the correct commit hash to fulfill AGPL requirements
           env.GIT_COMMIT_HASH = inputs.self.rev;
@@ -38,16 +45,6 @@
       packages = {
         zapp = mkZapp pkgs.pkgsStatic.rustPlatform;
         default = config.packages.zapp;
-
-        docker-image = pkgs.dockerTools.buildLayeredImage {
-          name = "zapp";
-          tag = "latest";
-
-          config = {
-            Entrypoint = [ (pkgs.lib.getExe config.packages.zapp) ];
-            ExposedPorts."8080/tcp" = { };
-          };
-        };
       };
     };
 }
