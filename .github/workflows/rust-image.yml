@@ -209,28 +209,51 @@ jobs:
           IMAGE: ${{ github.event_name == 'pull_request' && 'registry.famedly.net/zapp' || 'registry.famedly.net/zapp' }}/zapp
         name: Sign the images and attest what they hold
         run: |-
+          # Sigstore's services come from its TUF repository, which names
+          # one log to write to. That log refused uploads for hours on
+          # 2026-12-11 and no image could be signed. Its successor is a
+          # second place for the same record, and verifiers trust both.
+          #
+          # Sigstore does not hand out this address yet and will retire
+          # it for a newer one, so it is only where to go when the log
+          # it does name fails. Remove it once that one is Rekor v2.
+          cosign signing-config create --with-default-services --no-default-rekor \
+          	--rekor="url=https://log2025-1.rekor.sigstore.dev,api-version=2,start-time=2025-10-06T00:00:00Z,operator=sigstore.dev" \
+          	--rekor-config=ANY --out "$RUNNER_TEMP/rekor-v2.json"
+
+          # A step signs several times and one refused upload failed all
+          # of it, so each is tried again on its own.
+          record() {
+          	for wait in 10 30 60; do
+          		cosign "$@" && return
+          		cosign "$@" --signing-config "$RUNNER_TEMP/rekor-v2.json" && return
+          		sleep "$wait"
+          	done
+          	return 1
+          }
+
           digest="$(cat digests/amd64)"
 
-          cosign sign --yes "$IMAGE@$digest"
+          record sign --yes "$IMAGE@$digest"
 
-          cosign attest --yes --type spdxjson \
+          record attest --yes --type spdxjson \
           	--predicate sboms/image-amd64.spdx.json \
           	"$IMAGE@$digest"
 
           digest="$(cat digests/arm64)"
 
-          cosign sign --yes "$IMAGE@$digest"
+          record sign --yes "$IMAGE@$digest"
 
-          cosign attest --yes --type spdxjson \
+          record attest --yes --type spdxjson \
           	--predicate sboms/image-arm64.spdx.json \
           	"$IMAGE@$digest"
 
           # What anyone pulls by tag, and so what a policy checks.
           list="$(cat digests/list)"
 
-          cosign sign --yes "$IMAGE@$list"
+          record sign --yes "$IMAGE@$list"
 
-          cosign attest --yes --type spdxjson \
+          record attest --yes --type spdxjson \
           	--predicate sboms/source.spdx.json \
           	"$IMAGE@$list"
         shell: nix shell --inputs-from . nixpkgs#cosign --command bash -e {0}
