@@ -187,21 +187,21 @@ jobs:
 
           skopeo copy --digestfile digests/amd64 \
           	docker-archive:images/image-amd64.tar \
-          	"docker://$IMAGE:$TAG-amd64"
+          	"docker://$IMAGE:$TAG-candidate-amd64"
 
           skopeo copy --digestfile digests/arm64 \
           	docker-archive:images/image-arm64.tar \
-          	"docker://$IMAGE:$TAG-arm64"
+          	"docker://$IMAGE:$TAG-candidate-arm64"
 
           manifest-tool push from-args \
           	--platforms linux/amd64,linux/arm64 \
-          	--template "$IMAGE:$TAG-ARCH" \
-          	--target "$IMAGE:$TAG"
+          	--template "$IMAGE:$TAG-candidate-ARCH" \
+          	--target "$IMAGE:$TAG-candidate"
 
           # The one thing pushed here without a digest of its own. Read back
           # rather than parsed out of the push, so what is signed below is
           # what the registry serves.
-          skopeo inspect --raw "docker://$IMAGE:$TAG" >digests/list.json
+          skopeo inspect --raw "docker://$IMAGE:$TAG-candidate" >digests/list.json
 
           skopeo manifest-digest digests/list.json >digests/list
         shell: nix shell --inputs-from . nixpkgs#manifest-tool nixpkgs#skopeo --command bash -e {0}
@@ -257,6 +257,23 @@ jobs:
           	--predicate sboms/source.spdx.json \
           	"$IMAGE@$list"
         shell: nix shell --inputs-from . nixpkgs#cosign --command bash -e {0}
+      - env:
+          IMAGE: ${{ github.event_name == 'pull_request' && 'registry.famedly.net/zapp' || 'registry.famedly.net/zapp' }}/zapp
+          TAG: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.ref_name }}
+        name: Move the tags to the signed images
+        run: |
+          skopeo copy --preserve-digests \
+          	"docker://$IMAGE@$(cat digests/amd64)" \
+          	"docker://$IMAGE:$TAG-amd64"
+
+          skopeo copy --preserve-digests \
+          	"docker://$IMAGE@$(cat digests/arm64)" \
+          	"docker://$IMAGE:$TAG-arm64"
+
+          skopeo copy --all --preserve-digests \
+          	"docker://$IMAGE@$(cat digests/list)" \
+          	"docker://$IMAGE:$TAG"
+        shell: nix shell --inputs-from . nixpkgs#skopeo --command bash -e {0}
     timeout-minutes: 20
 name: Build and push the container image
 "on":
