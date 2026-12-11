@@ -32,11 +32,11 @@
         "wrappers": "wrappers"
       },
       "locked": {
-        "lastModified": 1796993716,
-        "narHash": "sha256-3ZSGLlzbT1sXQWvpkBGAbGiUX1s1xvepRaGi0GWEgiU=",
+        "lastModified": 1796995226,
+        "narHash": "sha256-xSRwMdOo38/WJ80l8A3uAqLCfRXksH73dlUwF3rnTXM=",
         "owner": "famedly",
         "repo": "engineering-standards",
-        "rev": "38b306211c68a24bf93be0853641923845f3383f",
+        "rev": "1652716fec6fe6ae1488a62d39f4532aba826390",
         "type": "github"
       },
       "original": {
