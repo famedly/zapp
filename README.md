@@ -24,8 +24,8 @@ to the control cluster's issuer.
 
 zapp runs in the local kind environment of
 [platform-gitops](https://github.com/famedly/platform-gitops), next to both
-clusters' Zitadels: `local/up.sh` there, then `local/smoke.sh`, whose last step
-reaches data-1's Zitadel through data-1's zapp.
+clusters' Zitadels: `local/up.sh` there, then `local/smoke.sh`, in which Account
+Discovery reaches data-1's Zitadel through data-1's zapp.
 [Development](docs/development.md) has the details.
 
 ## Documentation
@@ -35,7 +35,7 @@ reaches data-1's Zitadel through data-1's zapp.
 | [How it works](docs/how-it-works.md)   | verification, the API, provisioning, the trust model, garbage collection |
 | [Configuration](docs/configuration.md) | running it, grants and their patterns, account names                     |
 | [Deployment](docs/deployment.md)       | the chart, where chart and image are published                           |
-| [Development](docs/development.md)     | checks, testing in a kind cluster, the mock client                       |
+| [Development](docs/development.md)     | checks, testing in a kind cluster                                        |
 
 ## License
 

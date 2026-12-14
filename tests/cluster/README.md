@@ -44,5 +44,5 @@ and image.
 ## End to end
 
 zapp has no client of its own here: Account Discovery is one. platform-gitops'
-`local/smoke.sh` ends with a discovery that reaches data-1's Zitadel through
-data-1's zapp; the Customer Manager's Playwright suite signs in through both.
+`local/smoke.sh` runs a discovery that reaches data-1's Zitadel through data-1's
+zapp; the Customer Manager's Playwright suite signs in through both.

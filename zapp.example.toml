@@ -24,7 +24,7 @@ account_prefix_https = "zapp/"
 # issuers are rejected outright. Must differ from account_prefix_https, as
 # the prefix is the only place the scheme is encoded. Only for local testing.
 account_prefix_http = "zapp-insecure/"
-# Personal access token lifetime (humantime syntax, e.g. "30m", "12h",
+# Credential lifetime (humantime syntax, e.g. "30m", "12h",
 # "7days"), used when a grant does not set its own duration.
 default_duration = "24h"
 
@@ -66,8 +66,7 @@ hard = "36h"
 #
 # Only use https:// patterns in production: an http:// (or *://) pattern
 # entitles plain-http issuers, whose ownership proof can be spoofed on the
-# network. http:// exists for local testing, e.g. with the mock issuer
-# (`cargo run --example mock_client`), and additionally requires
+# network. http:// exists for local testing and additionally requires
 # zitadel.account_prefix_http to be set:
 #
 # [[grants]]
