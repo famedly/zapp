@@ -20,6 +20,10 @@ is verified:
   own, serve the discovery documents publicly, and mint tokens with
   `kubectl create token <sa> --audience=zapp` (or a projected volume).
 
+Both endpoints must be on the issuer's own origin (scheme, host and port), and
+zapp follows no redirects. Kubernetes derives `jwks_uri` from the API server's
+address unless `--service-account-jwks-uri` points it at the issuer's host.
+
 The issuer is matched against a configurable ruleset; each rule names the
 Zitadel organisation it entitles to. Keep production patterns on `https://` (an
 http ownership proof can be spoofed on the network) and reserve `http://` for

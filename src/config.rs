@@ -46,8 +46,8 @@ pub struct ZitadelConfig {
 	/// is encoded in the service account name.
 	#[serde(default)]
 	pub account_prefix_http: Option<String>,
-	/// Default lifetime of the personal access token issued for a service
-	/// account, e.g. "24h" or "30m".
+	/// Default lifetime of the credential (personal access token or machine
+	/// key) issued for a service account, e.g. "24h" or "30m".
 	#[serde(default = "default_duration", with = "humantime_serde")]
 	pub default_duration: Duration,
 }
@@ -106,12 +106,12 @@ pub struct GrantConfig {
 	/// Patterns should normally use https://. An "http://" (or "*://")
 	/// pattern is accepted but entitles plain-http issuers, whose
 	/// ownership proof can be spoofed on the network; only use it for
-	/// local testing (e.g. "http://localhost:*/**" with the mock issuer).
+	/// local testing (e.g. "http://localhost:*/**").
 	pub pattern: String,
 	/// ID of the Zitadel organisation in which the service account and
 	/// project for matching issuers are created.
 	pub org_id: String,
-	/// Personal access token lifetime, e.g. "12h"; falls back to
+	/// Credential lifetime, e.g. "12h"; falls back to
 	/// `zitadel.default_duration` when unset.
 	#[serde(default, with = "humantime_serde::option")]
 	pub duration: Option<Duration>,

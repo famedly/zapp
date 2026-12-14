@@ -7,7 +7,8 @@ name: zapp
 description: >-
   zapp next to a Zitadel: clients that prove a granted service account issuer
   get a service account and project in Zitadel and a short-lived credential
-  for it. Installed once per Zitadel, by the identity unit.
+  for it. Installed once per Zitadel; see docs/deployment.md for who installs
+  it where.
 type: application
 version: 0.1.0
 appVersion: 0.1.0

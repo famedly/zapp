@@ -8,7 +8,7 @@ use crate::{config::GrantConfig, pattern::pattern_matches};
 
 /// The entitlement resolved for a verified issuer: the Zitadel organisation
 /// in which its service account and project live, and how long the issued
-/// personal access token is valid.
+/// credential is valid.
 #[derive(Debug, Clone)]
 pub struct Entitlement {
 	pub org_id: String,
