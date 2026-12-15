@@ -6,22 +6,23 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 # Deployment
 
-zapp runs once next to each Zitadel, installed two ways today:
+zapp runs once next to each Zitadel, always from this chart:
 
-| Where                                      | Installed by                                                                                                                           | Host it is served on |
-| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| platform-gitops' local kind clusters       | this repository's chart, HelmRelease `identity-zapp` (`apps/identity/local/zapp`)                                                      | `httpRoute.host`     |
-| the cloud clusters (platform-gitops `dev`) | the `identity` unit of [platform-charts](https://github.com/famedly/platform-charts), with a zapp template of its own (`zapp.enabled`) | `zapp.host`          |
+| Where                                      | Installed by                                                                                                                       |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| platform-gitops' local kind clusters       | HelmRelease `identity-zapp` (`apps/identity/local/zapp`)                                                                           |
+| the cloud clusters (platform-gitops `dev`) | the `identity` unit of [platform-charts](https://github.com/famedly/platform-charts), with this chart's values under `zapp.values` |
 
 Account Discovery reaches a data cluster's zapp at its service account issuer's
-host under `/zapp/`: set that host in the value of the last column.
+host under `/zapp/`: set that host in `httpRoute.host`.
 
 ## Published
 
-| What  | Where                                         | Tags                                                               |
-| ----- | --------------------------------------------- | ------------------------------------------------------------------ |
-| Image | `registry.famedly.net/zapp/zapp`              | `next` (digest-pinned as `next@sha256:…`), `pr-<number>`, `vX.Y.Z` |
-| Chart | `oci://registry.famedly.net/zapp/charts/zapp` | `0.1.0-next.<short sha>`, `0.1.0-<branch>.<short sha>`, `X.Y.Z`    |
+| What | Where | Tags | | ----- | ---------------------------------------------
+| | Image | `registry.famedly.net/zapp/zapp` | `next` (digest-pinned as
+`next@sha256:…`), `pr-<number>`, `vX.Y.Z` | | Chart |
+`oci://registry.famedly.net/zapp/charts/zapp` | `0.1.0-next.<short sha>`,
+`0.1.0-<branch>.<short sha>`, `X.Y.Z` |
 
 `.github/workflows/rust-image.yml` builds the image for amd64 and arm64 from the
 flake's package, signs it and attaches an SBOM; it pushes with its own GitHub
