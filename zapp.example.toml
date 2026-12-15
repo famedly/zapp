@@ -21,24 +21,22 @@ key_file = "/run/secrets/zapp-key.json"
 # similar) in the prefix if one is wanted.
 account_prefix_https = "zapp/"
 # Prefix for plain-http issuers. Optional: if unset (the default), http
-# issuers are rejected outright. Must differ from account_prefix_https, as
+# issuers are rejected outright. Neither prefix may start with the other, as
 # the prefix is the only place the scheme is encoded. Only for local testing.
-account_prefix_http = "zapp-insecure/"
+# account_prefix_http = "zapp-insecure/"
 # Credential lifetime (humantime syntax, e.g. "30m", "12h",
 # "7days"), used when a grant does not set its own duration.
 default_duration = "24h"
 
-# zapp always fetches {issuer}/.well-known/openid-configuration from the
-# token's issuer. If the metadata advertises an introspection_endpoint,
-# the token is verified via OAuth 2.0 token introspection (RFC 7662);
-# otherwise its signature is checked against the advertised jwks_uri (e.g.
-# Kubernetes service account tokens whose --service-account-issuer is
+# zapp fetches {issuer}/.well-known/openid-configuration from the token's
+# issuer and checks the token's signature against the advertised jwks_uri
+# (e.g. Kubernetes service account tokens whose --service-account-issuer is
 # served publicly on the domain).
 [verification]
-# Audience the token must carry, regardless of how it is verified
-# (e.g. `kubectl create token <sa> --audience=zapp`).
-audience = "zapp"
-# Timeout in seconds for discovery, introspection and JWKS requests.
+# Required audience the token must carry, unique to this zapp instance, e.g.
+# its public URL (`kubectl create token <sa> --audience=<this>`).
+audience = "https://zapp.example.com"
+# Timeout in seconds for discovery and JWKS requests.
 timeout_secs = 10
 
 # Garbage collection of service accounts whose issuer stopped renewing.
@@ -81,10 +79,12 @@ org_id = "123456789012345678"
 duration = "12h"
 
 # A client that needs more than its own project, e.g. reading users across
-# all organisations. instance_roles are only allowed for an exact issuer (no
-# wildcards) and require zitadel.key_file to belong to an IAM_OWNER.
+# all organisations. instance_roles are only allowed for an exact https://
+# issuer (no wildcards) with a subject, the only `sub` its token may carry,
+# and require zitadel.key_file to belong to an IAM_OWNER.
 #
 # [[grants]]
 # pattern = "https://central.example.com/k8s"
 # org_id = "123456789012345678"
 # instance_roles = ["IAM_OWNER_VIEWER"]
+# subject = "system:serviceaccount:ad:account-discovery"

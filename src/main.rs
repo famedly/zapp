@@ -13,6 +13,7 @@ mod zitadel;
 use std::sync::Arc;
 
 use anyhow::Context;
+use tokio::signal::unix::{SignalKind, signal};
 use tracing::info;
 
 use crate::{
@@ -50,13 +51,8 @@ async fn main() -> anyhow::Result<()> {
 	}
 
 	let state = Arc::new(AppState {
-		// Plain-http issuers are only verified (and thus talked to) at
-		// all when an http account prefix is configured.
-		verifier: DomainVerifier::new(
-			&config.verification,
-			config.zitadel.account_prefix_http.is_some(),
-		)?,
-		resolver: Box::new(StaticResolver::new(config.grants, config.zitadel.default_duration)),
+		verifier: DomainVerifier::new(&config.verification)?,
+		resolver: StaticResolver::new(config.grants, config.zitadel.default_duration),
 		zitadel,
 		account_prefix_https: config.zitadel.account_prefix_https.clone(),
 		account_prefix_http: config.zitadel.account_prefix_http.clone(),
@@ -71,6 +67,12 @@ async fn main() -> anyhow::Result<()> {
 		config.listen,
 		server::SOURCE_OFFER
 	);
-	axum::serve(listener, server::router(state)).await?;
+	// As PID 1, zapp would otherwise ignore SIGTERM until the SIGKILL.
+	let mut sigterm = signal(SignalKind::terminate()).context("handling SIGTERM")?;
+	axum::serve(listener, server::router(state))
+		.with_graceful_shutdown(async move {
+			sigterm.recv().await;
+		})
+		.await?;
 	Ok(())
 }
