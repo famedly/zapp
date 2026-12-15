@@ -24,18 +24,8 @@ pub enum VerifyError {
 		"issuer {0:?} has an invalid path (segments must be lowercase alphanumerics, '-', '_' or '.'; no credentials/query/fragment)"
 	)]
 	InvalidIssuerPath(String),
-	#[error("plain-http issuer {0:?} is not accepted (no account_prefix_http configured)")]
-	HttpIssuerDisallowed(String),
 	#[error("discovery on {domain} failed: {reason}")]
 	Discovery { domain: String, reason: String },
-	#[error("{0} metadata has neither introspection_endpoint nor jwks_uri")]
-	NoDiscoveredMethod(String),
-	#[error("introspection endpoint {0:?} is not a URL on the issuer's origin")]
-	UntrustedIntrospectionEndpoint(String),
-	#[error("introspection request to {domain} failed: {reason}")]
-	Introspection { domain: String, reason: String },
-	#[error("token was rejected by the introspection endpoint of {0}")]
-	TokenInactive(String),
 	#[error("discovery document issuer {found:?} does not match token issuer {expected:?}")]
 	IssuerMismatch { expected: String, found: String },
 	#[error("jwks_uri {0:?} is not a URL on the issuer's origin")]
@@ -50,12 +40,11 @@ pub enum VerifyError {
 
 /// Claims parsed from an unverified token payload: the raw `iss` value,
 /// the origin (scheme, domain, port) and normalized path extracted from
-/// it, and the audiences (`aud`).
+/// it, the audiences (`aud`) and the subject (`sub`).
 #[derive(Debug, Clone)]
 pub struct TokenClaims {
 	pub raw: String,
-	/// "https" or "http". Plain http is accepted here; keeping grant
-	/// patterns on https:// is the operator's responsibility.
+	/// "https" or "http".
 	pub scheme: String,
 	pub domain: String,
 	/// Non-default port, if any.
@@ -64,6 +53,7 @@ pub struct TokenClaims {
 	/// `policy::is_valid_path`).
 	pub path: String,
 	pub audiences: Vec<String>,
+	pub subject: Option<String>,
 }
 
 impl TokenClaims {
@@ -98,141 +88,58 @@ impl TokenClaims {
 
 /// Verifies domain ownership.
 ///
-/// The issuer domain is taken from the token's `iss` claim, and
-/// `{issuer}/.well-known/openid-configuration` is fetched from it. If the
-/// metadata advertises an `introspection_endpoint`, the token is verified
-/// via OAuth 2.0 token introspection (RFC 7662); otherwise its signature
-/// is verified against the advertised `jwks_uri` (suited for Kubernetes
-/// service account tokens whose issuer is served publicly).
+/// `{issuer}/.well-known/openid-configuration` is fetched from the token's
+/// `iss`, and the token's signature is verified against the advertised
+/// `jwks_uri` (suited for Kubernetes service account tokens whose issuer is
+/// served publicly).
 ///
 /// The trust anchor is the discovery fetch, which is pinned to the claimed
-/// origin. Both advertised endpoints must additionally be URLs on that
-/// same origin: this rejects transitive trust in third-party
-/// infrastructure and keeps outbound requests pinned to the claimed origin.
-///
-/// Plain-http issuers are only verified when an http account prefix is
-/// configured; beyond that, it is the operator's responsibility to only
-/// configure `https://` grant patterns unless plain http is really wanted.
+/// origin. The `jwks_uri` must be on that same origin too: this rejects
+/// transitive trust in third-party infrastructure and keeps outbound
+/// requests pinned to the claimed origin.
 pub struct DomainVerifier {
 	http: reqwest::Client,
-	/// Audience every token must carry, regardless of verification path.
+	/// Audience every token must carry.
 	audience: String,
-	/// Whether plain-http issuers are verified at all (true iff an http
-	/// account prefix is configured). Checked before any outbound request,
-	/// so with http disabled zapp never talks to arbitrary host:port
-	/// origins named in unauthenticated tokens.
-	allow_http: bool,
 }
 
 #[derive(Deserialize)]
 struct DiscoveryMetadata {
 	issuer: Option<String>,
-	introspection_endpoint: Option<String>,
 	jwks_uri: Option<String>,
 }
 
 impl DomainVerifier {
-	pub fn new(config: &VerificationConfig, allow_http: bool) -> anyhow::Result<Self> {
+	pub fn new(config: &VerificationConfig) -> anyhow::Result<Self> {
 		let http = reqwest::Client::builder()
 			.timeout(Duration::from_secs(config.timeout_secs))
 			.redirect(reqwest::redirect::Policy::none())
 			.build()?;
-		Ok(Self { http, audience: config.audience.clone(), allow_http })
+		Ok(Self { http, audience: config.audience.clone() })
 	}
 
-	/// Verifies the token and returns the proven issuer claims.
-	pub async fn verify(&self, token: &str) -> Result<TokenClaims, VerifyError> {
-		let issuer = parse_claims(token)?;
-
-		if issuer.scheme == "http" && !self.allow_http {
-			return Err(VerifyError::HttpIssuerDisallowed(issuer.raw));
-		}
-
-		// Audience binding applies to every token, no matter how it is
-		// verified: it prevents tokens minted for other services from
-		// being replayed against zapp.
+	/// Verifies `token`, whose unverified claims the caller already parsed.
+	pub async fn verify(&self, issuer: &TokenClaims, token: &str) -> Result<(), VerifyError> {
+		// Tokens minted for other services never reach the issuer.
 		if !issuer.audiences.iter().any(|a| a == &self.audience) {
 			return Err(VerifyError::AudienceMismatch {
 				expected: self.audience.clone(),
-				found: issuer.audiences,
+				found: issuer.audiences.clone(),
 			});
 		}
 
-		let metadata = self.fetch_discovery(&issuer).await.map_err(|e| VerifyError::Discovery {
-			domain: issuer.domain.clone(),
-			reason: e.to_string(),
-		})?;
-
-		if let Some(endpoint) = metadata.introspection_endpoint {
-			self.introspect(&issuer, &endpoint, token).await?;
-		} else if let Some(jwks_uri) = metadata.jwks_uri {
-			self.verify_jwks(&issuer, metadata.issuer.as_deref(), &jwks_uri, token).await?;
-		} else {
-			return Err(VerifyError::NoDiscoveredMethod(issuer.domain));
-		}
-		Ok(issuer)
+		let discovery =
+			|reason: String| VerifyError::Discovery { domain: issuer.domain.clone(), reason };
+		let metadata = self.fetch_discovery(issuer).await.map_err(|e| discovery(e.to_string()))?;
+		let jwks_uri =
+			metadata.jwks_uri.ok_or_else(|| discovery("metadata has no jwks_uri".to_string()))?;
+		self.verify_jwks(issuer, metadata.issuer.as_deref(), &jwks_uri, token).await
 	}
 
 	async fn fetch_discovery(&self, issuer: &TokenClaims) -> reqwest::Result<DiscoveryMetadata> {
 		let url = issuer.discovery_url();
 		let response = self.http.get(&url).send().await?.error_for_status()?;
 		response.json().await
-	}
-
-	async fn introspect(
-		&self,
-		issuer: &TokenClaims,
-		endpoint: &str,
-		token: &str,
-	) -> Result<(), VerifyError> {
-		let domain = issuer.domain.as_str();
-		// Not strictly required for the core proof: the discovery document
-		// itself was fetched from the claimed origin, so the origin
-		// endorsed this endpoint. We still reject delegation to other hosts
-		// (defense in depth): off-origin verifiers can be compromised, lapse
-		// or change hands independently of the domain, and pinning outbound
-		// requests to the claimed origin contains SSRF. Ownership here means
-		// the origin itself answers for the token, not that it once pointed
-		// at some third party that does.
-		let parsed: reqwest::Url = endpoint
-			.parse()
-			.map_err(|_| VerifyError::UntrustedIntrospectionEndpoint(endpoint.to_string()))?;
-		if parsed.scheme() != issuer.scheme
-			|| parsed.host_str() != Some(domain)
-			|| parsed.port() != issuer.port
-		{
-			return Err(VerifyError::UntrustedIntrospectionEndpoint(endpoint.to_string()));
-		}
-
-		#[derive(Deserialize)]
-		struct IntrospectionResponse {
-			active: bool,
-		}
-
-		let response = self
-			.http
-			.post(endpoint)
-			.form(&[("token", token)])
-			.send()
-			.await
-			.map_err(|e| VerifyError::Introspection {
-				domain: domain.to_string(),
-				reason: e.to_string(),
-			})?
-			.error_for_status()
-			.map_err(|e| VerifyError::Introspection {
-				domain: domain.to_string(),
-				reason: e.to_string(),
-			})?;
-		let body: IntrospectionResponse =
-			response.json().await.map_err(|e| VerifyError::Introspection {
-				domain: domain.to_string(),
-				reason: format!("invalid introspection response: {e}"),
-			})?;
-		if !body.active {
-			return Err(VerifyError::TokenInactive(domain.to_string()));
-		}
-		Ok(())
 	}
 
 	async fn verify_jwks(
@@ -256,10 +163,7 @@ impl DomainVerifier {
 			});
 		}
 
-		// Same-origin pin as for the introspection endpoint (see there):
-		// the discovery document already endorses this jwks_uri, but we
-		// reject off-origin delegation so the key material vouching for
-		// the token is served by the claimed origin itself.
+		// Off-origin key servers can change hands apart from the domain.
 		let jwks_url: reqwest::Url =
 			jwks_uri.parse().map_err(|_| VerifyError::UntrustedJwksUri(jwks_uri.to_string()))?;
 		if jwks_url.scheme() != issuer.scheme
@@ -324,15 +228,16 @@ fn validate_with_jwks(
 	Ok(())
 }
 
-/// Extracts issuer and audiences from an (unverified) JWT payload. The
-/// issuer is only used to decide *which* domain to ask for verification;
-/// trust is established by the introspection or JWKS check against that
+/// Extracts issuer, audiences and subject from an (unverified) JWT
+/// payload. The issuer is only used to decide *which* domain to ask for
+/// verification; trust is established by the JWKS check against that
 /// domain.
 pub fn parse_claims(token: &str) -> Result<TokenClaims, VerifyError> {
 	#[derive(Deserialize)]
 	struct RawClaims {
 		iss: Option<String>,
 		aud: Option<RawAudience>,
+		sub: Option<String>,
 	}
 
 	/// RFC 7519: aud is either a single string or an array of strings.
@@ -344,8 +249,8 @@ pub fn parse_claims(token: &str) -> Result<TokenClaims, VerifyError> {
 	}
 
 	// Decode without verifying: the claims only determine *which* domain
-	// to ask for verification. All checks (signature or introspection,
-	// exp, aud) happen afterwards against that domain.
+	// to ask for verification. All checks (signature, exp, aud) happen
+	// afterwards against that domain.
 	let raw = jsonwebtoken::dangerous::insecure_decode::<RawClaims>(token)
 		.map_err(|e| VerifyError::MalformedToken(e.to_string()))?
 		.claims;
@@ -359,8 +264,6 @@ pub fn parse_claims(token: &str) -> Result<TokenClaims, VerifyError> {
 
 	// The issuer must be a full https or plain-http URL; bare domains
 	// are rejected (matching OpenID Connect, where iss is always a URL).
-	// http is not rejected here: whether it is trusted is decided by the
-	// http opt-in and the configured grant patterns.
 	let url: reqwest::Url =
 		issuer.parse().map_err(|_| VerifyError::InvalidIssuerDomain(issuer.to_string()))?;
 	if url.scheme() != "https" && url.scheme() != "http" {
@@ -387,15 +290,24 @@ pub fn parse_claims(token: &str) -> Result<TokenClaims, VerifyError> {
 	if !is_valid_domain(&domain) {
 		return Err(VerifyError::InvalidIssuerDomain(issuer.to_string()));
 	}
-	Ok(TokenClaims { raw: issuer.to_string(), scheme, domain, port, path, audiences })
+	Ok(TokenClaims {
+		raw: issuer.to_string(),
+		scheme,
+		domain,
+		port,
+		path,
+		audiences,
+		subject: raw.sub,
+	})
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+	use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+	use axum::{Json, Router, routing::get};
 	use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 	use jsonwebtoken::{Algorithm, EncodingKey, Header};
-	use p256::{elliptic_curve::sec1::ToEncodedPoint, pkcs8::EncodePrivateKey};
-	use serde_json::json;
+	use serde_json::{Value, json};
 
 	use super::*;
 
@@ -541,12 +453,12 @@ mod tests {
 
 	/// Generates a fresh P-256 keypair: (signing key, JWKS with the public
 	/// key under kid "test").
-	fn test_keypair() -> (EncodingKey, JwkSet) {
-		let secret = p256::SecretKey::random(&mut rand_core::OsRng);
-		let der = secret.to_pkcs8_der().expect("encode private key");
-		let encoding_key = EncodingKey::from_ec_der(der.as_bytes());
+	pub(crate) fn test_keypair() -> (EncodingKey, JwkSet) {
+		let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+		let encoding_key = EncodingKey::from_ec_der(pair.to_pkcs8v1().unwrap().as_ref());
 
-		let point = secret.public_key().to_encoded_point(false);
+		// Uncompressed SEC1 point: 0x04, then x and y.
+		let point = pair.public_key().as_ref();
 		let jwks = serde_json::from_value(json!({
 			"keys": [{
 				"kty": "EC",
@@ -554,21 +466,21 @@ mod tests {
 				"alg": "ES256",
 				"use": "sig",
 				"kid": "test",
-				"x": URL_SAFE_NO_PAD.encode(point.x().unwrap()),
-				"y": URL_SAFE_NO_PAD.encode(point.y().unwrap()),
+				"x": URL_SAFE_NO_PAD.encode(&point[1..33]),
+				"y": URL_SAFE_NO_PAD.encode(&point[33..65]),
 			}]
 		}))
 		.expect("valid JWKS");
 		(encoding_key, jwks)
 	}
 
-	fn sign(key: &EncodingKey, kid: &str, claims: serde_json::Value) -> String {
+	pub(crate) fn sign(key: &EncodingKey, kid: &str, claims: Value) -> String {
 		let mut header = Header::new(Algorithm::ES256);
 		header.kid = Some(kid.to_string());
 		jsonwebtoken::encode(&header, &claims, key).expect("signing")
 	}
 
-	fn now() -> i64 {
+	pub(crate) fn now() -> i64 {
 		std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
 	}
 
@@ -657,12 +569,80 @@ mod tests {
 		let token = jsonwebtoken::encode(
 			&header,
 			&json!({"iss": ISSUER, "aud": [AUDIENCE], "exp": now() + 300}),
-			&EncodingKey::from_secret(b"guessable"),
+			&EncodingKey::from_secret(b"guessable").unwrap(),
 		)
 		.unwrap();
 		assert!(matches!(
 			validate_with_jwks(&jwks, &token, AUDIENCE, ISSUER),
 			Err(VerifyError::Jwt(_))
 		));
+	}
+
+	/// Serves `jwks` at "/jwks" and the discovery document `discovery`
+	/// makes from the issuer URL; returns that URL.
+	pub(crate) async fn serve_issuer(
+		jwks: &JwkSet,
+		discovery: impl FnOnce(&str) -> Value,
+	) -> String {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let issuer = format!("http://{}", listener.local_addr().unwrap());
+		let (discovery, jwks) = (discovery(&issuer), serde_json::to_value(jwks).unwrap());
+		let router = Router::new()
+			.route("/.well-known/openid-configuration", get(move || async move { Json(discovery) }))
+			.route("/jwks", get(move || async move { Json(jwks) }));
+		tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+		issuer
+	}
+
+	/// The usual discovery document of `issuer`.
+	pub(crate) fn discovery(issuer: &str) -> Value {
+		json!({"issuer": issuer, "jwks_uri": format!("{issuer}/jwks")})
+	}
+
+	#[tokio::test]
+	async fn verifies_against_the_issuers_discovery_and_jwks() {
+		let verifier = DomainVerifier::new(&VerificationConfig {
+			audience: AUDIENCE.to_string(),
+			timeout_secs: 10,
+		})
+		.unwrap();
+		let (key, jwks) = test_keypair();
+		let verify = |issuer: String, audience: &str| {
+			let token =
+				sign(&key, "test", json!({"iss": issuer, "aud": [audience], "exp": now() + 300}));
+			let verifier = &verifier;
+			async move { verifier.verify(&parse_claims(&token).unwrap(), &token).await }
+		};
+
+		let issuer = serve_issuer(&jwks, discovery).await;
+		verify(issuer.clone(), AUDIENCE).await.expect("valid token");
+		assert!(matches!(
+			verify(issuer, "other-zapp").await,
+			Err(VerifyError::AudienceMismatch { .. })
+		));
+
+		let other_issuer = serve_issuer(
+			&jwks,
+			|issuer| json!({"issuer": "https://app.famedly.dev", "jwks_uri": format!("{issuer}/jwks")}),
+		)
+		.await;
+		assert!(matches!(
+			verify(other_issuer, AUDIENCE).await,
+			Err(VerifyError::IssuerMismatch { .. })
+		));
+
+		// Nothing listens on port 1; the pin refuses before any request.
+		let off_origin = serve_issuer(
+			&jwks,
+			|issuer| json!({"issuer": issuer, "jwks_uri": "http://127.0.0.1:1/jwks"}),
+		)
+		.await;
+		assert!(matches!(
+			verify(off_origin, AUDIENCE).await,
+			Err(VerifyError::UntrustedJwksUri(_))
+		));
+
+		let no_jwks = serve_issuer(&jwks, |issuer| json!({"issuer": issuer})).await;
+		assert!(matches!(verify(no_jwks, AUDIENCE).await, Err(VerifyError::Discovery { .. })));
 	}
 }

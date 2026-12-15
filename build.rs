@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::process::Command;
+use std::{path::Path, process::Command};
 
 fn main() {
 	println!("cargo:rerun-if-env-changed=GIT_COMMIT_HASH");
@@ -10,14 +10,20 @@ fn main() {
 		return;
 	}
 
-	let git_dir = git(&["rev-parse", "--absolute-git-dir"]).expect("git should output git-dir");
-	let head_ref = git(&["symbolic-ref", "--quiet", "HEAD"]);
-	let hash =
-		git(&["rev-parse", head_ref.as_deref().unwrap_or("HEAD")]).expect("git should output rev");
+	let hash = git(&["rev-parse", "HEAD"]).expect("git should output rev");
 	println!("cargo:rustc-env=GIT_COMMIT_HASH={hash}");
-	println!("cargo:rerun-if-changed={git_dir}/HEAD");
-	if let Some(head_ref) = head_ref {
-		println!("cargo:rerun-if-changed={git_dir}/{head_ref}");
+	// --git-path also finds refs in a linked worktree's common dir.
+	let mut watched = vec!["HEAD".to_string()];
+	watched.extend(git(&["symbolic-ref", "--quiet", "HEAD"]));
+	for name in watched {
+		let path = git(&["rev-parse", "--git-path", &name]).expect("git should output a path");
+		println!("cargo:rerun-if-changed={path}");
+	}
+	// Cargo treats a missing watched file as always stale.
+	let packed =
+		git(&["rev-parse", "--git-path", "packed-refs"]).expect("git should output a path");
+	if Path::new(&packed).exists() {
+		println!("cargo:rerun-if-changed={packed}");
 	}
 }
 

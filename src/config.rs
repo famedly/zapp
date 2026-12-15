@@ -9,6 +9,7 @@ use serde::Deserialize;
 use url::Url;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
 	/// Address to listen on, e.g. "0.0.0.0:8080".
 	#[serde(default = "default_listen")]
@@ -26,6 +27,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZitadelConfig {
 	/// Base URL of the Zitadel instance, e.g. "https://auth.example.com".
 	pub url: Url,
@@ -41,9 +43,9 @@ pub struct ZitadelConfig {
 	#[serde(default = "default_account_prefix")]
 	pub account_prefix_https: String,
 	/// Prefix for service account names of plain-http issuers. Optional: if
-	/// unset, http issuers are rejected outright. Must differ from
-	/// account_prefix_https, since the prefix is the only place the scheme
-	/// is encoded in the service account name.
+	/// unset, http issuers are rejected outright. Neither prefix may start
+	/// with the other, since the prefix is the only place the scheme is
+	/// encoded in the service account name.
 	#[serde(default)]
 	pub account_prefix_http: Option<String>,
 	/// Default lifetime of the credential (personal access token or machine
@@ -52,24 +54,25 @@ pub struct ZitadelConfig {
 	pub default_duration: Duration,
 }
 
-/// How self-issued tokens are verified. zapp always fetches
-/// `{issuer}/.well-known/openid-configuration` and then uses the advertised
-/// `introspection_endpoint` (preferred) or `jwks_uri`.
+/// How self-issued tokens are verified: against the `jwks_uri` named by
+/// `{issuer}/.well-known/openid-configuration`.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerificationConfig {
-	/// Audience every token must carry, regardless of how it is verified.
-	/// Kubernetes: `kubectl create token <sa> --audience=<this>`.
-	#[serde(default = "default_audience")]
+	/// Audience every token must carry. Required and unique to this zapp
+	/// instance (e.g. its public URL), so a token sent to one zapp cannot be
+	/// replayed against another. Kubernetes: `kubectl create token <sa>
+	/// --audience=<this>`.
+	#[serde(default)]
 	pub audience: String,
-	/// Timeout in seconds for verification HTTP requests (discovery,
-	/// introspection and JWKS fetches).
+	/// Timeout in seconds for discovery and JWKS requests.
 	#[serde(default = "default_timeout_secs")]
 	pub timeout_secs: u64,
 }
 
 impl Default for VerificationConfig {
 	fn default() -> Self {
-		Self { audience: default_audience(), timeout_secs: default_timeout_secs() }
+		Self { audience: String::new(), timeout_secs: default_timeout_secs() }
 	}
 }
 
@@ -77,6 +80,7 @@ impl Default for VerificationConfig {
 /// newest personal access token or machine key was created (or since the
 /// account was created, if it has none).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GcConfig {
 	/// How often to run a collection pass, e.g. "10m".
 	#[serde(default = "default_gc_interval", with = "humantime_serde")]
@@ -94,19 +98,13 @@ pub struct GcConfig {
 /// A statically configured grant: issuers matching `pattern` are entitled to
 /// a service account and project in the given Zitadel organisation.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrantConfig {
-	/// Full issuer pattern, e.g. "https://*.famedly.dev/**" or
-	/// "https://trusted.example.com/k8s". The scheme may be "*" for any
-	/// scheme; the host part matches label by label ('*' once per label,
-	/// "**" once per hostname as its own label for any number of labels)
-	/// with an optional ":port" (or ":*" for any port); the path part
-	/// matches segment by segment ('*' once per segment, "/**/" once per
-	/// path for any number of segments).
+	/// Issuer pattern, e.g. "https://*.famedly.dev/**"; grammar in [`crate::pattern::pattern_matches`].
 	///
-	/// Patterns should normally use https://. An "http://" (or "*://")
-	/// pattern is accepted but entitles plain-http issuers, whose
-	/// ownership proof can be spoofed on the network; only use it for
-	/// local testing (e.g. "http://localhost:*/**").
+	/// An "http://" (or "*://") pattern entitles plain-http issuers, whose
+	/// ownership proof can be spoofed on the network; only use it for local
+	/// testing.
 	pub pattern: String,
 	/// ID of the Zitadel organisation in which the service account and
 	/// project for matching issuers are created.
@@ -119,10 +117,15 @@ pub struct GrantConfig {
 	/// instance, e.g. `["IAM_OWNER_VIEWER"]` for a client that must read
 	/// users across all organisations. Empty by default: the account only
 	/// owns its project. Since these reach across every organisation, they
-	/// are only allowed for an exact issuer (a pattern without wildcards),
-	/// and zapp's own service user then needs `IAM_OWNER`.
+	/// are only allowed for an exact https issuer with a `subject`, and
+	/// zapp's own service user then needs `IAM_OWNER`.
 	#[serde(default)]
 	pub instance_roles: Vec<String>,
+	/// The only `sub` the issuer's token may carry, e.g.
+	/// "system:serviceaccount:ad:account-discovery". Without it, every
+	/// workload the issuer signs tokens for gets this grant's account.
+	#[serde(default)]
+	pub subject: Option<String>,
 }
 
 impl Config {
@@ -143,6 +146,14 @@ impl Config {
 		if self.zitadel.default_duration.is_zero() {
 			anyhow::bail!("zitadel.default_duration must be positive");
 		}
+		if self.verification.audience.is_empty() {
+			anyhow::bail!(
+				"verification.audience is required: use a value unique to this zapp instance, e.g. its public URL"
+			);
+		}
+		if self.verification.timeout_secs == 0 {
+			anyhow::bail!("verification.timeout_secs must be positive");
+		}
 		if let Some(gc) = &self.gc {
 			if gc.interval.is_zero() || gc.soft.is_zero() || gc.hard.is_zero() {
 				anyhow::bail!("gc.interval, gc.soft and gc.hard must be positive");
@@ -153,8 +164,7 @@ impl Config {
 			let longest_credential = self
 				.grants
 				.iter()
-				.filter_map(|grant| grant.duration)
-				.chain([self.zitadel.default_duration])
+				.map(|grant| grant.duration.unwrap_or(self.zitadel.default_duration))
 				.max()
 				.unwrap_or_default();
 			if gc.soft < longest_credential {
@@ -165,7 +175,7 @@ impl Config {
 				);
 			}
 		}
-		for grant in &self.grants {
+		for (index, grant) in self.grants.iter().enumerate() {
 			if !grant.pattern.starts_with("https://")
 				&& !grant.pattern.starts_with("http://")
 				&& !grant.pattern.starts_with("*://")
@@ -198,11 +208,36 @@ impl Config {
 			if grant.duration.is_some_and(|duration| duration.is_zero()) {
 				anyhow::bail!("grant pattern {:?}: duration must be positive", grant.pattern);
 			}
-			if !grant.instance_roles.is_empty() && grant.pattern.contains('*') {
-				anyhow::bail!(
-					"grant pattern {:?} has instance_roles, which are only allowed for an exact issuer without wildcards",
-					grant.pattern
-				);
+			if grant.subject.as_deref() == Some("") {
+				anyhow::bail!("grant pattern {:?}: subject must not be empty", grant.pattern);
+			}
+			if !grant.instance_roles.is_empty() {
+				if grant.pattern.contains('*') || !grant.pattern.starts_with("https://") {
+					anyhow::bail!(
+						"grant pattern {:?} has instance_roles, which are only allowed for an exact https:// issuer without wildcards",
+						grant.pattern
+					);
+				}
+				if grant.subject.is_none() {
+					anyhow::bail!(
+						"grant pattern {:?} has instance_roles, so it needs a subject: otherwise every workload of the issuer gets them",
+						grant.pattern
+					);
+				}
+				// The first match decides; an earlier one voids the pin.
+				let issuer = Url::parse(&grant.pattern)
+					.with_context(|| format!("grant pattern {:?}", grant.pattern))?;
+				let (domain, port) = (issuer.host_str().unwrap_or_default(), issuer.port());
+				let path = issuer.path().trim_end_matches('/');
+				if let Some(earlier) = self.grants[..index].iter().find(|earlier| {
+					crate::pattern::pattern_matches(&earlier.pattern, "https", domain, port, path)
+				}) {
+					anyhow::bail!(
+						"grant pattern {:?} has instance_roles, but the earlier grant pattern {:?} also matches its issuer and would be used instead; move it up",
+						grant.pattern,
+						earlier.pattern
+					);
+				}
 			}
 			if let Some(role) = grant.instance_roles.iter().find(|role| {
 				role.is_empty() || !role.chars().all(|c| c.is_ascii_uppercase() || c == '_')
@@ -219,9 +254,12 @@ impl Config {
 		)?;
 		if let Some(http_prefix) = &self.zitadel.account_prefix_http {
 			validate_account_prefix("zitadel.account_prefix_http", http_prefix)?;
-			if *http_prefix == self.zitadel.account_prefix_https {
+			let https_prefix = &self.zitadel.account_prefix_https;
+			if http_prefix.starts_with(https_prefix.as_str())
+				|| https_prefix.starts_with(http_prefix.as_str())
+			{
 				anyhow::bail!(
-					"zitadel.account_prefix_http must differ from zitadel.account_prefix_https: the prefix is the only place the issuer scheme is encoded in service account names"
+					"zitadel.account_prefix_http and zitadel.account_prefix_https must not start with one another: the prefix is the only place the issuer scheme is encoded in service account names"
 				);
 			}
 		}
@@ -255,10 +293,6 @@ fn default_gc_interval() -> Duration {
 	Duration::from_secs(10 * 60)
 }
 
-fn default_audience() -> String {
-	"zapp".to_string()
-}
-
 fn default_timeout_secs() -> u64 {
 	10
 }
@@ -276,10 +310,21 @@ mod tests {
 url = "https://auth.example.com"
 key_file = "/run/secrets/zapp-key.json"
 
+[verification]
+audience = "https://zapp.example.com"
+
 [[grants]]
 pattern = "https://trusted.example.com/k8s"
 org_id = "123456789012345678"
 "#;
+
+	/// MINIMAL with `key = value` added to its [zitadel] section.
+	fn with_zitadel(key_value: &str) -> String {
+		MINIMAL.replace(
+			"key_file = \"/run/secrets/zapp-key.json\"",
+			&format!("key_file = \"/run/secrets/zapp-key.json\"\n{key_value}"),
+		)
+	}
 
 	#[test]
 	fn accepts_minimal_config() {
@@ -288,7 +333,7 @@ org_id = "123456789012345678"
 		assert_eq!(config.zitadel.url.as_str(), "https://auth.example.com/");
 		assert_eq!(config.zitadel.account_prefix_https, "zapp/");
 		assert_eq!(config.zitadel.default_duration, Duration::from_secs(86_400));
-		assert_eq!(config.verification.audience, "zapp");
+		assert_eq!(config.verification.audience, "https://zapp.example.com");
 		assert_eq!(config.grants[0].org_id, "123456789012345678");
 		assert_eq!(config.grants[0].duration, None);
 	}
@@ -331,12 +376,50 @@ org_id = "123456789012345678"
 	}
 
 	#[test]
-	fn http_prefix_must_differ() {
+	fn prefixes_must_not_start_with_one_another() {
+		assert!(parse(&with_zitadel("account_prefix_http = \"zapp/\"")).is_err());
+		// http://central.x and https://test-central.x would share a name.
+		assert!(parse(&with_zitadel("account_prefix_http = \"zapp/test-\"")).is_err());
+		let reversed = "account_prefix_http = \"zapp-\"\naccount_prefix_https = \"zapp-s/\"";
+		assert!(parse(&with_zitadel(reversed)).is_err());
+		assert!(parse(&with_zitadel("account_prefix_http = \"zapp-insecure/\"")).is_ok());
+	}
+
+	#[test]
+	fn audience_is_required() {
+		let without = MINIMAL.replace("audience = \"https://zapp.example.com\"", "");
+		let error = parse(&without).unwrap_err().to_string();
+		assert!(error.contains("unique to this zapp instance"), "{error}");
+	}
+
+	#[test]
+	fn rejects_zero_timeout() {
 		let toml = MINIMAL.replace(
-			"key_file = \"/run/secrets/zapp-key.json\"",
-			"key_file = \"/run/secrets/zapp-key.json\"\naccount_prefix_http = \"zapp/\"",
+			"audience = \"https://zapp.example.com\"",
+			"audience = \"https://zapp.example.com\"\ntimeout_secs = 0",
 		);
 		assert!(parse(&toml).is_err());
+		assert!(parse(&toml.replace("timeout_secs = 0", "timeout_secs = 1")).is_ok());
+	}
+
+	#[test]
+	fn rejects_unknown_keys() {
+		for (known, unknown) in [
+			("[verification]", "[garbage_collection]\n[verification]"),
+			("key_file =", "acount_prefix = \"x/\"\nkey_file ="),
+			("audience =", "audiance = \"x\"\naudience ="),
+			("org_id =", "durration = \"1h\"\norg_id ="),
+		] {
+			assert!(parse(&MINIMAL.replace(known, unknown)).is_err(), "{unknown}");
+		}
+		let gc = format!("{MINIMAL}\n[gc]\nsoft = \"24h\"\nhard = \"36h\"\n");
+		assert!(parse(&gc).is_ok());
+		assert!(parse(&format!("{gc}sotf = \"1h\"\n")).is_err());
+	}
+
+	#[test]
+	fn example_config_is_valid() {
+		parse(include_str!("../zapp.example.toml")).expect("example config is valid");
 	}
 
 	#[test]
@@ -367,23 +450,47 @@ org_id = "123456789012345678"
 		assert!(gc("12h", "36h").is_err(), "soft shorter than default_duration");
 		assert!(gc("0s", "36h").is_err());
 		assert!(parse(MINIMAL).expect("valid config").gc.is_none());
+
+		// Only lifetimes a grant actually hands out count.
+		let short = format!("{MINIMAL}duration = \"1h\"\n\n[gc]\nsoft = \"2h\"\nhard = \"3h\"\n");
+		assert!(parse(&short).is_ok());
 	}
 
 	#[test]
-	fn instance_roles_require_an_exact_issuer() {
-		let config = parse(&(MINIMAL.to_string() + "instance_roles = [\"IAM_OWNER_VIEWER\"]\n"))
-			.expect("valid config");
+	fn instance_roles_require_an_exact_https_issuer_and_subject() {
+		const ROLES: &str =
+			"instance_roles = [\"IAM_OWNER_VIEWER\"]\nsubject = \"system:serviceaccount:ad:ad\"\n";
+		let config = parse(&(MINIMAL.to_string() + ROLES)).expect("valid config");
 		assert_eq!(config.grants[0].instance_roles, ["IAM_OWNER_VIEWER"]);
+		assert_eq!(config.grants[0].subject.as_deref(), Some("system:serviceaccount:ad:ad"));
 		assert!(parse(MINIMAL).expect("valid config").grants[0].instance_roles.is_empty());
 
-		let wildcard = MINIMAL
-			.replace("https://trusted.example.com/k8s", "https://*.example.com/k8s")
-			+ "instance_roles = [\"IAM_OWNER_VIEWER\"]\n";
+		let wildcard =
+			MINIMAL.replace("https://trusted.example.com/k8s", "https://*.example.com/k8s") + ROLES;
 		assert!(parse(&wildcard).is_err(), "wildcard pattern with instance roles");
+		let http = with_zitadel("account_prefix_http = \"zapp-insecure/\"")
+			.replace("https://trusted", "http://trusted")
+			+ ROLES;
+		assert!(parse(&http).is_err(), "http pattern with instance roles");
+		let unpinned = MINIMAL.to_string() + "instance_roles = [\"IAM_OWNER_VIEWER\"]\n";
+		assert!(parse(&unpinned).is_err(), "instance roles without subject");
+		assert!(parse(&(MINIMAL.to_string() + "subject = \"\"\n")).is_err(), "empty subject");
 		for role in ["", "iam_owner", "IAM OWNER"] {
-			let toml = MINIMAL.to_string() + &format!("instance_roles = [\"{role}\"]\n");
+			let toml =
+				MINIMAL.to_string() + &format!("instance_roles = [\"{role}\"]\nsubject = \"s\"\n");
 			assert!(parse(&toml).is_err(), "role {role:?} should be rejected");
 		}
+	}
+
+	#[test]
+	fn instance_roles_grant_must_not_be_shadowed() {
+		const WILDCARD: &str =
+			"\n[[grants]]\npattern = \"https://**.example.com/**\"\norg_id = \"1\"\n";
+		let pinned = MINIMAL.to_string()
+			+ "instance_roles = [\"IAM_OWNER_VIEWER\"]\nsubject = \"system:serviceaccount:ad:ad\"\n";
+		assert!(parse(&(pinned.clone() + WILDCARD)).is_ok());
+		let (head, grant) = pinned.split_at(pinned.find("[[grants]]").unwrap());
+		assert!(parse(&format!("{head}{WILDCARD}\n{grant}")).is_err());
 	}
 
 	#[test]

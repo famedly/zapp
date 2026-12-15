@@ -6,35 +6,20 @@ use std::time::Duration;
 
 use crate::{config::GrantConfig, pattern::pattern_matches};
 
-/// The entitlement resolved for a verified issuer: the Zitadel organisation
-/// in which its service account and project live, and how long the issued
+/// The entitlement resolved for an issuer: the Zitadel organisation in
+/// which its service account and project live, and how long the issued
 /// credential is valid.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Entitlement {
 	pub org_id: String,
 	pub duration: Duration,
 	/// Roles on the whole Zitadel instance, on top of owning the project.
 	pub instance_roles: Vec<String>,
+	/// The only `sub` the issuer's token may carry, if pinned.
+	pub subject: Option<String>,
 }
 
-/// Resolves an issuer origin (scheme + domain + port) and path to an
-/// entitlement. Asked before the issuer is contacted and again once it is
-/// verified.
-///
-/// Today this is backed by statically configured patterns. In the future,
-/// implementations may query a third-party server for dynamic issuer
-/// details and translate them to an organisation.
-pub trait PermissionResolver: Send + Sync {
-	fn resolve(
-		&self,
-		scheme: &str,
-		domain: &str,
-		port: Option<u16>,
-		path: &str,
-	) -> Option<Entitlement>;
-}
-
-/// Static resolver matching issuers against configured patterns, in order.
+/// Matches issuers against the configured grants, in order.
 pub struct StaticResolver {
 	grants: Vec<GrantConfig>,
 	default_duration: Duration,
@@ -44,10 +29,9 @@ impl StaticResolver {
 	pub fn new(grants: Vec<GrantConfig>, default_duration: Duration) -> Self {
 		Self { grants, default_duration }
 	}
-}
 
-impl PermissionResolver for StaticResolver {
-	fn resolve(
+	/// The entitlement of the first grant matching the issuer, if any.
+	pub fn resolve(
 		&self,
 		scheme: &str,
 		domain: &str,
@@ -61,6 +45,7 @@ impl PermissionResolver for StaticResolver {
 				org_id: grant.org_id.clone(),
 				duration: grant.duration.unwrap_or(self.default_duration),
 				instance_roles: grant.instance_roles.clone(),
+				subject: grant.subject.clone(),
 			})
 	}
 }
@@ -104,6 +89,47 @@ pub fn is_valid_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn first_matching_grant_decides() {
+		let hour = Duration::from_secs(3600);
+		let grant = |pattern: &str, org_id: &str| GrantConfig {
+			pattern: pattern.to_string(),
+			org_id: org_id.to_string(),
+			duration: None,
+			instance_roles: Vec::new(),
+			subject: None,
+		};
+		let central = GrantConfig {
+			duration: Some(hour),
+			instance_roles: vec!["IAM_OWNER_VIEWER".to_string()],
+			subject: Some("system:serviceaccount:ad:ad".to_string()),
+			..grant("https://central.famedly.dev/k8s", "1")
+		};
+		let resolver =
+			StaticResolver::new(vec![central, grant("https://**.famedly.dev/**", "2")], 24 * hour);
+		let resolve = |domain: &str, path: &str| resolver.resolve("https", domain, None, path);
+
+		assert_eq!(
+			resolve("central.famedly.dev", "/k8s"),
+			Some(Entitlement {
+				org_id: "1".to_string(),
+				duration: hour,
+				instance_roles: vec!["IAM_OWNER_VIEWER".to_string()],
+				subject: Some("system:serviceaccount:ad:ad".to_string()),
+			})
+		);
+		assert_eq!(
+			resolve("data.famedly.dev", "/k8s"),
+			Some(Entitlement {
+				org_id: "2".to_string(),
+				duration: 24 * hour,
+				instance_roles: Vec::new(),
+				subject: None,
+			})
+		);
+		assert_eq!(resolve("famedly.example", "/k8s"), None);
+	}
 
 	#[test]
 	fn domain_validation() {
