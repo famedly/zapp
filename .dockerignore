@@ -2,5 +2,6 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-[default]
-extend-ignore-re = []
+# The image builds into its own cache and gets the commit as a build arg.
+**/target
+.git

@@ -8,10 +8,16 @@ jobs:
     runs-on: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
       - uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3
       - name: Run tests
         run: cargo nextest run --all-targets --all-features
-        shell: nix develop .#rust --command bash {0}
+        shell: nix develop .#rust --command bash -e {0}
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+        shell: nix develop .#rust --command bash -e {0}
+    timeout-minutes: 30
 name: Run tests
 "on":
   merge_group: {}
@@ -23,3 +29,5 @@ name: Run tests
       - reopened
       - synchronize
       - ready_for_review
+permissions:
+  contents: read

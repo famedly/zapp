@@ -100,12 +100,3 @@ repos:
     name: reuse
     stages: []
   repo: local
-- hooks:
-  - description: Check licensing info for REUSE compliance
-    entry: reuse lint
-    id: reuse
-    language: system
-    name: reuse
-    pass_filenames: false
-    stages: []
-  repo: local

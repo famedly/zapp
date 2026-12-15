@@ -28,20 +28,12 @@ pub fn pattern_matches(
 	port: Option<u16>,
 	path: &str,
 ) -> bool {
-	let Some((scheme_pattern, rest)) = pattern.split_once("://") else {
+	let Some((scheme_pattern, host_pattern, port_pattern, path_pattern)) = split(pattern) else {
 		return false;
 	};
 	if scheme_pattern != "*" && scheme_pattern != scheme {
 		return false;
 	}
-	let (host_pattern, path_pattern) = match rest.find('/') {
-		Some(i) => (&rest[..i], &rest[i..]),
-		None => (rest, "/"),
-	};
-	let (host_pattern, port_pattern) = match host_pattern.rsplit_once(':') {
-		Some((host, port)) => (host, Some(port)),
-		None => (host_pattern, None),
-	};
 	let port_ok = match port_pattern {
 		// No port in the pattern: only the scheme's default port matches.
 		None => port.is_none(),
@@ -51,9 +43,21 @@ pub fn pattern_matches(
 	port_ok && host_matches(host_pattern, domain) && path_matches(path_pattern, path)
 }
 
+/// Splits a pattern into scheme, host, port and path ("/" if absent).
+fn split(pattern: &str) -> Option<(&str, &str, Option<&str>, &str)> {
+	let (scheme, rest) = pattern.split_once("://")?;
+	let (host_port, path) = match rest.find('/') {
+		Some(i) => rest.split_at(i),
+		None => (rest, "/"),
+	};
+	let (host, port) = match host_port.rsplit_once(':') {
+		Some((host, port)) => (host, Some(port)),
+		None => (host_port, None),
+	};
+	Some((scheme, host, port, path))
+}
+
 fn host_matches(pattern: &str, domain: &str) -> bool {
-	let pattern = pattern.to_ascii_lowercase();
-	let domain = domain.to_ascii_lowercase();
 	let pattern_labels: Vec<&str> = pattern.split('.').collect();
 	let domain_labels: Vec<&str> = domain.split('.').collect();
 	segments_match(&pattern_labels, &domain_labels)
@@ -109,27 +113,34 @@ fn segment_matches(pattern: &str, value: &str) -> bool {
 ///   at most once per hostname;
 /// - "**" in the path must be its own segment (as in "/a/**/b") and may appear
 ///   at most once per path;
-/// - any other host label or path segment may contain at most one '*'.
+/// - any other host label or path segment may contain at most one '*';
+/// - it is lower case and does not spell out the scheme's default port, since
+///   no issuer could ever match it otherwise.
 pub fn validate_pattern(pattern: &str) -> Result<(), String> {
-	let Some((scheme, rest)) = pattern.split_once("://") else {
+	let Some((scheme, host, port, path)) = split(pattern) else {
 		return Err("missing \"://\" after the scheme".to_string());
 	};
 	if scheme.contains('*') && scheme != "*" {
 		return Err(format!("a scheme wildcard must be exactly \"*\", got {scheme:?}"));
 	}
-	let (host_port, path) = match rest.find('/') {
-		Some(i) => (&rest[..i], &rest[i..]),
-		None => (rest, "/"),
-	};
-	let (host, port) = match host_port.rsplit_once(':') {
-		Some((host, port)) => (host, Some(port)),
-		None => (host_port, None),
-	};
 	if let Some(port) = port
 		&& port != "*"
 		&& port.parse::<u16>().is_err()
 	{
 		return Err(format!("port {port:?} must be a port number or exactly \"*\""));
+	}
+	// Issuers never carry their scheme's default port.
+	let default_port = match scheme {
+		"https" => Some(443),
+		"http" => Some(80),
+		_ => None,
+	};
+	if default_port.is_some() && port.and_then(|port| port.parse::<u16>().ok()) == default_port {
+		return Err(format!("omit the default port of {scheme}://"));
+	}
+	// Issuer hosts and paths are lower case.
+	if pattern.bytes().any(|b| b.is_ascii_uppercase()) {
+		return Err("must be lower case".to_string());
 	}
 	if host.is_empty() {
 		return Err("missing host".to_string());
@@ -315,5 +326,14 @@ mod tests {
 		// Empty host labels are malformed.
 		assert!(validate_pattern("https://a..dev/").is_err());
 		assert!(validate_pattern("https:///k8s").is_err());
+		// The default port is never part of an issuer...
+		assert!(validate_pattern("https://a.dev:443/k8s").is_err());
+		assert!(validate_pattern("http://a.dev:80/").is_err());
+		// ...but is an ordinary port for the other scheme or any scheme.
+		assert!(validate_pattern("http://a.dev:443/").is_ok());
+		assert!(validate_pattern("*://a.dev:443/").is_ok());
+		// Issuer hosts and paths are lower case.
+		assert!(validate_pattern("https://A.dev/k8s").is_err());
+		assert!(validate_pattern("https://a.dev/K8s").is_err());
 	}
 }

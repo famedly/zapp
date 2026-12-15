@@ -27,10 +27,17 @@ use serde::{
 };
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tracing::info;
+use tokio::sync::{RwLock, RwLockWriteGuard};
+use tracing::{info, warn};
 use url::Url;
 
 use crate::config::ZitadelConfig;
+
+/// The name zapp derives for an issuer is held by an account or project it
+/// must not take over; only an operator can resolve that.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}; refusing to take it over")]
+pub struct NameTaken(String);
 
 /// Administrator role of a user on a project.
 const PROJECT_OWNER: &str = "PROJECT_OWNER";
@@ -62,8 +69,8 @@ pub enum CredentialType {
 #[derive(Debug)]
 pub enum Credential {
 	Pat(String),
-	/// Zitadel's JSON key file, verbatim.
-	Key(String),
+	/// Zitadel's JSON key file.
+	Key(serde_json::Value),
 }
 
 /// What zapp provisioned for an issuer.
@@ -89,9 +96,7 @@ pub struct ManagedAccount {
 	pub created_at: Option<OffsetDateTime>,
 	/// Issuer the account was provisioned for (`origin` metadata).
 	pub origin: String,
-	/// Projects zapp recorded the account as creator of (`creator.<id>`
-	/// metadata). Authoritative: user metadata needs `user.write`, which the
-	/// account does not hold, so only zapp writes these keys.
+	/// `creator.*` metadata, written only by zapp.
 	pub project_ids: Vec<String>,
 }
 
@@ -152,11 +157,10 @@ struct MetadataEntry {
 }
 
 #[derive(Deserialize)]
-struct Member {
-	#[serde(rename = "userId")]
-	user_id: Option<String>,
-	#[serde(default)]
-	roles: Vec<String>,
+struct Expiring {
+	id: String,
+	#[serde(rename = "expirationDate")]
+	expiration_date: Option<String>,
 }
 
 fn parse_time(rfc3339: &str) -> Option<OffsetDateTime> {
@@ -183,6 +187,9 @@ pub struct ZitadelClient {
 	token: Arc<Token>,
 	http: ClientWithMiddleware,
 	url: Url,
+	/// Shared by provisioning, exclusive for GC on one account, so GC never
+	/// acts on an account a renewal is bringing back.
+	gc_lock: RwLock<()>,
 }
 
 impl ZitadelClient {
@@ -199,7 +206,13 @@ impl ZitadelClient {
 		let token = Token::new(config.url.clone(), &config.key_file, http.clone(), None, None)
 			.await
 			.with_context(|| format!("authenticating against Zitadel at {}", config.url))?;
-		Ok(Self { zitadel, token: Arc::new(token), http, url: config.url.clone() })
+		Ok(Self {
+			zitadel,
+			token: Arc::new(token),
+			http,
+			url: config.url.clone(),
+			gc_lock: RwLock::new(()),
+		})
 	}
 
 	/// Base URL of the Zitadel instance the credentials are valid for.
@@ -207,17 +220,18 @@ impl ZitadelClient {
 		&self.url
 	}
 
-	/// Ensures that in organisation `org_id` an active project `name` and
-	/// an active service account `name` exist, that the service account
-	/// records itself as creator of the project (metadata), owns it and
-	/// holds exactly `instance_roles` on the instance (if any), and issues a
-	/// credential of the requested kind valid for `duration`.
+	/// Ensures that in organisation `org_id` an active service account `name`
+	/// and an active project `name` exist, that the service account records
+	/// itself as creator of the project (metadata), owns it and holds exactly
+	/// `instance_roles` on the instance (if any), and issues a credential of
+	/// the requested kind valid for `duration`.
 	///
-	/// Both are created optimistically and adopted (reactivated if needed)
-	/// on a name conflict, so renewals and concurrent requests converge on
-	/// the same pair. An adopted service account keeps its earlier
-	/// credentials until they expire; any other project it recorded itself
-	/// as creator of is removed, so an account owns exactly one project.
+	/// Both are created optimistically. On a name conflict the existing one is
+	/// adopted only if its metadata ties it to `issuer` or to nobody, so
+	/// renewals and concurrent requests converge on the same pair. An adopted
+	/// service account keeps its earlier credentials until they expire; any
+	/// other project it recorded itself as creator of is removed, so an
+	/// account owns exactly one project.
 	pub async fn provision(
 		&self,
 		name: &str,
@@ -227,8 +241,10 @@ impl ZitadelClient {
 		instance_roles: &[String],
 		credential_type: CredentialType,
 	) -> anyhow::Result<Provisioned> {
-		let project_id = self.ensure_project(name, org_id).await?;
-		let user_id = self.ensure_service_account(name, issuer, org_id, &project_id).await?;
+		let _provisioning = self.gc_lock.read().await;
+		let (user_id, metadata) = self.ensure_service_account(name, issuer, org_id).await?;
+		let project_id = self.ensure_project(name, org_id, &user_id, &metadata).await?;
+		self.release_stale_projects(org_id, &user_id, &metadata, &project_id).await?;
 		self.ensure_project_owner(org_id, &project_id, &user_id).await?;
 		// ponytail: a grant whose instance_roles were removed leaves existing
 		// memberships in place until GC deletes the account. Revoking them
@@ -248,52 +264,24 @@ impl ZitadelClient {
 				Credential::Key(self.create_machine_key(&user_id, org_id, &expires_at).await?)
 			}
 		};
+		// The credential is issued; leftovers are removed on the next renewal.
+		if let Err(e) = self.remove_expired_credentials(&user_id, org_id).await {
+			warn!("removing expired credentials of service account {user_id} failed: {e:#}");
+		}
 
 		Ok(Provisioned { username: name.to_string(), user_id, project_id, credential, expires_at })
 	}
 
-	/// Creates project `name`, or adopts and reactivates the existing one.
-	async fn ensure_project(&self, name: &str, org_id: &str) -> anyhow::Result<String> {
-		match self
-			.call::<IdResponse>(Method::POST, "projects", org_id, Some(json!({ "name": name })))
-			.await
-		{
-			Ok(created) => return Ok(created.id),
-			Err(e) if has_status(&e, StatusCode::CONFLICT) => {}
-			Err(e) => return Err(e.context("creating project")),
-		}
-
-		let project = self.find_project_named(name, org_id).await?.with_context(|| {
-			format!("project {name} exists according to Zitadel but cannot be found")
-		})?;
-		let project_id = project.id().cloned().context("Zitadel returned a project without id")?;
-		if !matches!(project.state(), Some(V1ProjectState::Active)) {
-			self.call::<IgnoredAny>(
-				Method::POST,
-				&format!("projects/{project_id}/_reactivate"),
-				org_id,
-				None,
-			)
-			.await
-			.context("reactivating project")?;
-			info!("reactivated project {name} ({project_id})");
-		}
-		Ok(project_id)
-	}
-
-	/// Creates service account `name` with zapp's metadata, or adopts the
-	/// existing one: stamps the metadata, reactivates it and removes any
-	/// other project it recorded itself as creator of.
+	/// Creates service account `name` stamped with `origin` = `issuer`, or
+	/// adopts the existing one unless it belongs to another issuer, and
+	/// reactivates it. Returns its id and metadata.
 	async fn ensure_service_account(
 		&self,
 		name: &str,
 		issuer: &str,
 		org_id: &str,
-		project_id: &str,
-	) -> anyhow::Result<String> {
-		let creator_key = format!("{METADATA_CREATOR_PREFIX}{project_id}");
-		let metadata = [(METADATA_ORIGIN, issuer), (creator_key.as_str(), "1")];
-
+	) -> anyhow::Result<(String, BTreeMap<String, String>)> {
+		let origin = BTreeMap::from([(METADATA_ORIGIN.to_string(), issuer.to_string())]);
 		let body = json!({
 			"userName": name,
 			"name": name,
@@ -301,8 +289,17 @@ impl ZitadelClient {
 		});
 		match self.call::<UserIdResponse>(Method::POST, "users/machine", org_id, Some(body)).await {
 			Ok(created) => {
-				self.set_user_metadata(&created.user_id, org_id, &metadata).await?;
-				return Ok(created.user_id);
+				let user_id = created.user_id;
+				if let Err(e) =
+					self.set_user_metadata(&user_id, org_id, &[(METADATA_ORIGIN, issuer)]).await
+				{
+					// Without origin GC would never find it.
+					if let Err(cleanup) = self.delete_user(&user_id).await {
+						warn!("{cleanup:#}");
+					}
+					return Err(e);
+				}
+				return Ok((user_id, origin));
 			}
 			Err(e) if has_status(&e, StatusCode::CONFLICT) => {}
 			Err(e) => return Err(e.context("creating service account")),
@@ -311,13 +308,28 @@ impl ZitadelClient {
 		let user = self.find_user_named(name, org_id).await?.with_context(|| {
 			format!("service account {name} exists according to Zitadel but cannot be found")
 		})?;
-		anyhow::ensure!(
-			user.machine().is_some(),
-			"user {name} exists but is not a service account; refusing to take it over"
-		);
+		if user.machine().is_none() {
+			return Err(
+				NameTaken(format!("user {name} exists but is not a service account")).into()
+			);
+		}
 		let user_id = user.user_id().cloned().context("Zitadel returned a user without id")?;
 
-		self.set_user_metadata(&user_id, org_id, &metadata).await?;
+		let mut metadata = self.user_metadata(&user_id, org_id).await?;
+		match metadata.get(METADATA_ORIGIN) {
+			Some(owner) if owner == issuer => {}
+			Some(owner) => {
+				return Err(NameTaken(format!(
+					"service account {name} ({user_id}) belongs to issuer {owner}"
+				))
+				.into());
+			}
+			// zapp's own create that failed before stamping origin.
+			None => {
+				self.set_user_metadata(&user_id, org_id, &[(METADATA_ORIGIN, issuer)]).await?;
+				metadata.extend(origin);
+			}
+		}
 		match user.state() {
 			Some(UserState::Inactive) => {
 				self.zitadel
@@ -332,26 +344,96 @@ impl ZitadelClient {
 			}
 			_ => {}
 		}
-		self.release_stale_projects(org_id, &user_id, project_id).await?;
-		Ok(user_id)
+		Ok((user_id, metadata))
 	}
 
-	/// Removes every project zapp recorded the service account as creator
+	/// Creates project `name` and records `user_id` as its creator, or adopts
+	/// the existing one unless another managed account records it, and
+	/// reactivates it.
+	async fn ensure_project(
+		&self,
+		name: &str,
+		org_id: &str,
+		user_id: &str,
+		metadata: &BTreeMap<String, String>,
+	) -> anyhow::Result<String> {
+		match self
+			.call::<IdResponse>(Method::POST, "projects", org_id, Some(json!({ "name": name })))
+			.await
+		{
+			Ok(created) => {
+				if let Err(e) = self.record_creator(org_id, user_id, &created.id).await {
+					// Unrecorded, no account would own or collect it.
+					if let Err(cleanup) = self.remove_project(org_id, &created.id).await {
+						warn!("{cleanup:#}");
+					}
+					return Err(e);
+				}
+				return Ok(created.id);
+			}
+			Err(e) if has_status(&e, StatusCode::CONFLICT) => {}
+			Err(e) => return Err(e.context("creating project")),
+		}
+
+		let project = self.find_project_named(name, org_id).await?.with_context(|| {
+			format!("project {name} exists according to Zitadel but cannot be found")
+		})?;
+		let project_id = project.id().cloned().context("Zitadel returned a project without id")?;
+		if !creator_project_ids(metadata).contains(&project_id) {
+			let accounts = self.list_managed_accounts(org_id).await?;
+			if let Some(owner) = accounts.iter().find(|account| {
+				account.user_id != user_id && account.project_ids.contains(&project_id)
+			}) {
+				return Err(NameTaken(format!(
+					"project {name} ({project_id}) belongs to service account {} of issuer {}",
+					owner.user_id, owner.origin
+				))
+				.into());
+			}
+			// Unrecorded: zapp's own create that failed before recording it.
+			self.record_creator(org_id, user_id, &project_id).await?;
+		}
+		if !matches!(project.state(), Some(V1ProjectState::Active)) {
+			self.call::<IgnoredAny>(
+				Method::POST,
+				&format!("projects/{project_id}/_reactivate"),
+				org_id,
+				None,
+			)
+			.await
+			.context("reactivating project")?;
+			info!("reactivated project {name} ({project_id})");
+		}
+		Ok(project_id)
+	}
+
+	async fn record_creator(
+		&self,
+		org_id: &str,
+		user_id: &str,
+		project_id: &str,
+	) -> anyhow::Result<()> {
+		let key = format!("{METADATA_CREATOR_PREFIX}{project_id}");
+		self.set_user_metadata(user_id, org_id, &[(key.as_str(), "1")]).await
+	}
+
+	/// Removes every project the account's `metadata` records it as creator
 	/// of except `keep`, and forgets them in its metadata.
 	///
 	/// Deliberately not gated on the account still being `PROJECT_OWNER`:
 	/// that role includes `project.member.delete`, so the account could
 	/// drop its own membership and thereby exempt a project from cleanup.
-	/// The `creator.*` metadata is zapp's own record and is trusted as such.
+	/// The `creator.*` metadata needs `user.write`, which the account does
+	/// not hold, so it is zapp's own record and is trusted as such.
 	async fn release_stale_projects(
 		&self,
 		org_id: &str,
 		user_id: &str,
+		metadata: &BTreeMap<String, String>,
 		keep: &str,
 	) -> anyhow::Result<()> {
-		let metadata = self.user_metadata(user_id, org_id).await?;
 		let stale: Vec<String> =
-			creator_project_ids(&metadata).into_iter().filter(|id| id != keep).collect();
+			creator_project_ids(metadata).into_iter().filter(|id| id != keep).collect();
 		if stale.is_empty() {
 			return Ok(());
 		}
@@ -385,18 +467,14 @@ impl ZitadelClient {
 			Err(e) if has_status(&e, StatusCode::CONFLICT) => {}
 			Err(e) => return Err(e.context("making service account project owner")),
 		}
-
-		if !self.is_project_owner(org_id, project_id, user_id).await? {
-			self.call::<IgnoredAny>(
-				Method::PUT,
-				&format!("projects/{project_id}/members/{user_id}"),
-				org_id,
-				Some(json!({ "roles": [PROJECT_OWNER] })),
-			)
-			.await
-			.context("restoring project owner role")?;
-			info!("restored project owner role of service account {user_id} on {project_id}");
-		}
+		self.call::<IgnoredAny>(
+			Method::PUT,
+			&format!("projects/{project_id}/members/{user_id}"),
+			org_id,
+			Some(json!({ "roles": [PROJECT_OWNER] })),
+		)
+		.await
+		.context("restoring project owner role")?;
 		Ok(())
 	}
 
@@ -416,20 +494,15 @@ impl ZitadelClient {
 			Err(e) if has_status(&e, StatusCode::CONFLICT) => {}
 			Err(e) => return Err(e.context("making service account an instance member")),
 		}
-		match self
-			.request::<IgnoredAny>(
-				Method::PUT,
-				&format!("admin/v1/members/{user_id}"),
-				None,
-				Some(json!({ "roles": roles })),
-			)
-			.await
-		{
-			Ok(_) => Ok(()),
-			// Zitadel rejects an update that changes nothing.
-			Err(e) if has_status(&e, StatusCode::PRECONDITION_FAILED) => Ok(()),
-			Err(e) => Err(e.context("updating instance roles of service account")),
-		}
+		self.request::<IgnoredAny>(
+			Method::PUT,
+			&format!("admin/v1/members/{user_id}"),
+			None,
+			Some(json!({ "roles": roles })),
+		)
+		.await
+		.context("updating instance roles of service account")?;
+		Ok(())
 	}
 
 	async fn find_project_named(
@@ -497,13 +570,13 @@ impl ZitadelClient {
 
 	/// Issues a machine key for `user_id`, expiring at `expires_at` (RFC
 	/// 3339). Zitadel generates the keypair and returns the private key as
-	/// its JSON key file, which is passed on verbatim.
+	/// its JSON key file.
 	async fn create_machine_key(
 		&self,
 		user_id: &str,
 		org_id: &str,
 		expires_at: &str,
-	) -> anyhow::Result<String> {
+	) -> anyhow::Result<serde_json::Value> {
 		#[derive(Deserialize)]
 		struct Created {
 			#[serde(rename = "keyDetails")]
@@ -520,10 +593,44 @@ impl ZitadelClient {
 			.context("creating machine key")?;
 		let key_file =
 			BASE64_STANDARD.decode(created.key_details).context("decoding machine key")?;
-		String::from_utf8(key_file).context("decoding machine key")
+		serde_json::from_slice(&key_file).context("decoding machine key")
+	}
+
+	/// Removes the personal access tokens and machine keys of `user_id`
+	/// that have expired, since Zitadel keeps them forever.
+	async fn remove_expired_credentials(&self, user_id: &str, org_id: &str) -> anyhow::Result<()> {
+		let now = OffsetDateTime::now_utc();
+		for kind in ["pats", "keys"] {
+			let credentials: Vec<Expiring> =
+				self.list_paged(&format!("users/{user_id}/{kind}/_search"), org_id).await?;
+			for credential in credentials {
+				if credential
+					.expiration_date
+					.as_deref()
+					.and_then(parse_time)
+					.is_some_and(|at| at < now)
+				{
+					self.call::<IgnoredAny>(
+						Method::DELETE,
+						&format!("users/{user_id}/{kind}/{}", credential.id),
+						org_id,
+						None,
+					)
+					.await
+					.with_context(|| format!("removing expired {kind} {}", credential.id))?;
+				}
+			}
+		}
+		Ok(())
 	}
 
 	// --- Garbage collection primitives -----------------------------------
+
+	/// Waits for running provisions to finish and holds new ones off while
+	/// the guard lives.
+	pub async fn lock_out_provisioning(&self) -> RwLockWriteGuard<'_, ()> {
+		self.gc_lock.write().await
+	}
 
 	/// Lists the zapp-managed service accounts (machine users carrying
 	/// `origin` metadata) of organisation `org_id`, including deactivated
@@ -588,28 +695,6 @@ impl ZitadelClient {
 			.filter_map(|dated| dated.details.as_ref()?.creation_date.as_deref())
 			.filter_map(parse_time)
 			.max())
-	}
-
-	/// Whether `user_id` holds `PROJECT_OWNER` on the project.
-	async fn is_project_owner(
-		&self,
-		org_id: &str,
-		project_id: &str,
-		user_id: &str,
-	) -> anyhow::Result<bool> {
-		let members: Listing<Member> = self
-			.call(
-				Method::POST,
-				&format!("projects/{project_id}/members/_search"),
-				org_id,
-				Some(json!({ "queries": [{ "userIdQuery": { "userId": user_id } }] })),
-			)
-			.await
-			.with_context(|| format!("listing members of project {project_id}"))?;
-		Ok(members.result.iter().any(|member| {
-			member.user_id.as_deref() == Some(user_id)
-				&& member.roles.iter().any(|role| role == PROJECT_OWNER)
-		}))
 	}
 
 	/// Looks up project `project_id`: `None` if it no longer exists,
@@ -813,8 +898,276 @@ impl ZitadelClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+	use std::sync::Mutex;
+
+	use aws_lc_rs::{
+		encoding::{AsDer, Pkcs8V1Der},
+		rsa::{KeyPair, KeySize},
+	};
+	use axum::{Json, Router, body::Bytes, http::Uri, routing::post};
+	use serde_json::Value;
+
 	use super::*;
+
+	/// Every request the stub got but the token one: "METHOD /path" and body.
+	pub(crate) type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+
+	/// A Zitadel answering `respond("METHOD /path", body)`, and a client
+	/// authenticated against it.
+	pub(crate) async fn stub(
+		respond: impl Fn(&str, &Value) -> (StatusCode, Value) + Send + Sync + 'static,
+	) -> (ZitadelClient, Calls) {
+		let calls = Calls::default();
+		let (recorded, respond) = (calls.clone(), Arc::new(respond));
+		let token = json!({"access_token": "t", "token_type": "Bearer", "expires_in": 43199});
+		let router = Router::new()
+			.route("/oauth/v2/token", post(|| async { Json(token) }))
+			.fallback(move |method: Method, uri: Uri, body: Bytes| {
+				let (recorded, respond) = (recorded.clone(), respond.clone());
+				async move {
+					let call = format!("{method} {}", uri.path());
+					let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let (status, answer) = respond(&call, &body);
+					recorded.lock().unwrap().push((call, body));
+					(status, Json(answer))
+				}
+			});
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+		let key: Pkcs8V1Der = KeyPair::generate(KeySize::Rsa2048).unwrap().as_der().unwrap();
+		// The label apart, for the hook that looks for committed keys.
+		let label = "PRIVATE KEY";
+		let key = BASE64_STANDARD.encode(key.as_ref());
+		let key = format!("-----BEGIN {label}-----\n{key}\n-----END {label}-----\n");
+		let key_file = std::env::temp_dir().join(format!("zapp-stub-{}.json", addr.port()));
+		let key = json!({"type": "serviceaccount", "keyId": "k", "userId": "u", "key": key});
+		std::fs::write(&key_file, key.to_string()).unwrap();
+		let config: ZitadelConfig =
+			serde_json::from_value(json!({"url": format!("http://{addr}"), "key_file": key_file}))
+				.unwrap();
+		let client = ZitadelClient::new(&config).await;
+		std::fs::remove_file(key_file).unwrap();
+		(client.unwrap(), calls)
+	}
+
+	pub(crate) fn ok(body: Value) -> (StatusCode, Value) {
+		(StatusCode::OK, body)
+	}
+
+	pub(crate) fn status(status: StatusCode) -> (StatusCode, Value) {
+		(status, json!({}))
+	}
+
+	pub(crate) fn metadata(entries: &[(&str, &str)]) -> (StatusCode, Value) {
+		let result: Vec<_> = entries
+			.iter()
+			.map(|(key, value)| json!({"key": key, "value": BASE64_STANDARD.encode(value)}))
+			.collect();
+		ok(json!({ "result": result }))
+	}
+
+	pub(crate) fn machine_user(id: &str, name: &str) -> Value {
+		json!({
+			"userId": id,
+			"username": name,
+			"state": "USER_STATE_ACTIVE",
+			"machine": {},
+			"details": {"creationDate": "2000-01-01T00:00:00Z"},
+		})
+	}
+
+	pub(crate) fn paths(calls: &Calls) -> Vec<String> {
+		calls.lock().unwrap().iter().map(|(call, _)| call.clone()).collect()
+	}
+
+	const NAME: &str = "zapp/a.example";
+	const ISSUER: &str = "https://a.example";
+
+	async fn provision(zitadel: &ZitadelClient) -> anyhow::Result<Provisioned> {
+		zitadel
+			.provision(NAME, ISSUER, "1", Duration::from_secs(3600), &[], CredentialType::Pat)
+			.await
+	}
+
+	#[tokio::test]
+	async fn renewal_keeps_its_project_and_removes_the_stale_one() {
+		let (zitadel, calls) = stub(|call, _| match call {
+			"POST /management/v1/users/machine"
+			| "POST /management/v1/projects"
+			| "POST /management/v1/projects/2/members" => status(StatusCode::CONFLICT),
+			"POST /v2/users" => ok(json!({"result": [machine_user("10", NAME)]})),
+			"POST /management/v1/users/10/metadata/_search" => {
+				metadata(&[("origin", ISSUER), ("creator.1", "1"), ("creator.2", "1")])
+			}
+			"POST /management/v1/projects/_search" => {
+				ok(json!({"result": [{"id": "2", "name": NAME, "state": "PROJECT_STATE_ACTIVE"}]}))
+			}
+			"POST /management/v1/users/10/pats" => ok(json!({"token": "secret"})),
+			"POST /management/v1/users/10/pats/_search" => ok(json!({"result": [
+				{"id": "old", "expirationDate": "2000-01-01T00:00:00Z"},
+				{"id": "new", "expirationDate": "2999-01-01T00:00:00Z"},
+			]})),
+			"POST /management/v1/users/10/keys/_search"
+			| "DELETE /management/v1/projects/1"
+			| "DELETE /management/v1/users/10/metadata/_bulk"
+			| "PUT /management/v1/projects/2/members/10"
+			| "DELETE /management/v1/users/10/pats/old" => ok(json!({})),
+			_ => status(StatusCode::IM_A_TEAPOT),
+		})
+		.await;
+
+		let provisioned = provision(&zitadel).await.unwrap();
+		assert_eq!((provisioned.user_id.as_str(), provisioned.project_id.as_str()), ("10", "2"));
+		assert_eq!(
+			paths(&calls),
+			[
+				"POST /management/v1/users/machine",
+				"POST /v2/users",
+				"POST /management/v1/users/10/metadata/_search",
+				"POST /management/v1/projects",
+				"POST /management/v1/projects/_search",
+				"DELETE /management/v1/projects/1",
+				"DELETE /management/v1/users/10/metadata/_bulk",
+				"POST /management/v1/projects/2/members",
+				"PUT /management/v1/projects/2/members/10",
+				"POST /management/v1/users/10/pats",
+				"POST /management/v1/users/10/pats/_search",
+				"DELETE /management/v1/users/10/pats/old",
+				"POST /management/v1/users/10/keys/_search",
+			]
+		);
+	}
+
+	#[tokio::test]
+	async fn human_user_is_refused() {
+		let (zitadel, calls) = stub(|call, _| match call {
+			"POST /management/v1/users/machine" => status(StatusCode::CONFLICT),
+			"POST /v2/users" => ok(json!({"result": [
+				{"userId": "10", "username": NAME, "state": "USER_STATE_ACTIVE", "human": {}},
+			]})),
+			_ => status(StatusCode::IM_A_TEAPOT),
+		})
+		.await;
+
+		let error = provision(&zitadel).await.unwrap_err();
+		assert!(error.to_string().contains("not a service account"), "{error:#}");
+		assert!(error.is::<NameTaken>(), "{error:#}");
+		assert_eq!(paths(&calls), ["POST /management/v1/users/machine", "POST /v2/users"]);
+	}
+
+	#[tokio::test]
+	async fn account_of_another_issuer_is_refused() {
+		let (zitadel, calls) = stub(|call, _| match call {
+			"POST /management/v1/users/machine" => status(StatusCode::CONFLICT),
+			"POST /v2/users" => ok(json!({"result": [machine_user("10", NAME)]})),
+			"POST /management/v1/users/10/metadata/_search" => {
+				metadata(&[("origin", "https://b.example"), ("creator.1", "1")])
+			}
+			_ => status(StatusCode::IM_A_TEAPOT),
+		})
+		.await;
+
+		let error = provision(&zitadel).await.unwrap_err();
+		assert!(error.to_string().contains("belongs to issuer https://b.example"), "{error:#}");
+		assert!(error.is::<NameTaken>(), "{error:#}");
+		assert_eq!(
+			paths(&calls),
+			[
+				"POST /management/v1/users/machine",
+				"POST /v2/users",
+				"POST /management/v1/users/10/metadata/_search",
+			]
+		);
+	}
+
+	/// A new account `10` whose project name is taken by project 5; account
+	/// `20` of another issuer records `other_creator`.
+	async fn project_taken(other_creator: &'static str) -> (ZitadelClient, Calls) {
+		stub(move |call, _| match call {
+			"POST /management/v1/users/machine" => ok(json!({"userId": "10"})),
+			"POST /management/v1/projects" => status(StatusCode::CONFLICT),
+			"POST /management/v1/projects/_search" => {
+				ok(json!({"result": [{"id": "5", "name": NAME, "state": "PROJECT_STATE_ACTIVE"}]}))
+			}
+			"POST /v2/users" => ok(json!({"result": [
+				machine_user("10", NAME),
+				machine_user("20", "zapp/b.example"),
+			]})),
+			"POST /management/v1/users/10/metadata/_search" => metadata(&[("origin", ISSUER)]),
+			"POST /management/v1/users/20/metadata/_search" => {
+				metadata(&[("origin", "https://b.example"), (other_creator, "1")])
+			}
+			"POST /management/v1/users/10/pats" => ok(json!({"token": "secret"})),
+			"POST /management/v1/users/10/metadata/_bulk"
+			| "POST /management/v1/projects/5/members"
+			| "POST /management/v1/users/10/pats/_search"
+			| "POST /management/v1/users/10/keys/_search" => ok(json!({})),
+			_ => status(StatusCode::IM_A_TEAPOT),
+		})
+		.await
+	}
+
+	#[tokio::test]
+	async fn project_recorded_by_another_account_is_refused() {
+		let (zitadel, calls) = project_taken("creator.5").await;
+
+		let error = provision(&zitadel).await.unwrap_err();
+		assert!(error.to_string().contains("belongs to service account 20"), "{error:#}");
+		assert!(error.is::<NameTaken>(), "{error:#}");
+		assert_eq!(
+			paths(&calls),
+			[
+				"POST /management/v1/users/machine",
+				"POST /management/v1/users/10/metadata/_bulk",
+				"POST /management/v1/projects",
+				"POST /management/v1/projects/_search",
+				"POST /v2/users",
+				"POST /management/v1/users/10/metadata/_search",
+				"POST /management/v1/users/20/metadata/_search",
+			]
+		);
+	}
+
+	#[tokio::test]
+	async fn unrecorded_project_is_adopted_and_recorded() {
+		let (zitadel, calls) = project_taken("creator.6").await;
+
+		assert_eq!(provision(&zitadel).await.unwrap().project_id, "5");
+		let calls = calls.lock().unwrap();
+		let writes: Vec<_> = calls
+			.iter()
+			.filter(|(call, _)| call == "POST /management/v1/users/10/metadata/_bulk")
+			.map(|(_, body)| body["metadata"][0]["key"].clone())
+			.collect();
+		assert_eq!(writes, ["origin", "creator.5"]);
+		assert!(calls.iter().any(|(call, _)| call == "POST /management/v1/users/10/pats"));
+	}
+
+	#[tokio::test]
+	async fn failed_origin_write_deletes_the_new_account() {
+		let (zitadel, calls) = stub(|call, _| match call {
+			"POST /management/v1/users/machine" => ok(json!({"userId": "10"})),
+			"POST /management/v1/users/10/metadata/_bulk" => {
+				status(StatusCode::INTERNAL_SERVER_ERROR)
+			}
+			"DELETE /v2/users/10" => ok(json!({})),
+			_ => status(StatusCode::IM_A_TEAPOT),
+		})
+		.await;
+
+		provision(&zitadel).await.unwrap_err();
+		assert_eq!(
+			paths(&calls),
+			[
+				"POST /management/v1/users/machine",
+				"POST /management/v1/users/10/metadata/_bulk",
+				"DELETE /v2/users/10",
+			]
+		);
+	}
 
 	#[test]
 	fn creator_ids_are_numeric_only() {

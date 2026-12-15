@@ -6,20 +6,21 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 # Development
 
-`nix develop` (or direnv) provides the toolchain and the pre-commit hooks.
+`nix develop` provides everything these checks need.
 
 ## Checks
 
-| Check                                                                                 | CI                                      |
-| ------------------------------------------------------------------------------------- | --------------------------------------- |
-| `cargo nextest run --all-targets --all-features`                                      | `tests.yml`                             |
-| `prek run --all-files`: formatting (treefmt, rustfmt included), REUSE                 | `check-pre-commit-hooks.yml`            |
-| `helm lint --strict --values deploy/chart/zapp/ci/lint-values.yaml deploy/chart/zapp` | `chart.yml`                             |
-| `cargo clippy --all-targets --all-features`                                           | not in CI; run it before a pull request |
+| Check                                                                                         | CI                           |
+| --------------------------------------------------------------------------------------------- | ---------------------------- |
+| `cargo nextest run --all-targets --all-features`                                              | `tests.yml`                  |
+| `cargo clippy --all-targets -- -D warnings`                                                   | `tests.yml`                  |
+| `prek run --all-files --stage pre-push`: formatting, REUSE, generated files                   | `check-pre-commit-hooks.yml` |
+| `helm lint --strict --values deploy/chart/zapp/ci/lint-values.yaml deploy/chart/zapp`         | `chart.yml`                  |
+| `helm template test-release --values deploy/chart/zapp/ci/lint-values.yaml deploy/chart/zapp` | `chart.yml`                  |
+
+The image build runs no tests.
 
 ## In a cluster
 
-[`tests/cluster`](../tests/cluster/README.md) runs this checkout, image and
-chart, in platform-gitops' local kind environment with Tilt. There Account
-Discovery is zapp's client: platform-gitops' `local/smoke.sh` and the Customer
-Manager's Playwright suite sign in through both clusters' zapps.
+[`tests/cluster`](../tests/cluster/README.md) runs this checkout in
+platform-gitops' local kind environment.

@@ -2,25 +2,8 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Garbage collection of zapp-managed service accounts and their projects.
-//!
-//! An issuer that stops renewing is presumed gone. Its service account is
-//! recognised by the `origin` metadata zapp stamps on it, its projects by the
-//! `creator.<project id>` metadata keys. The age of an account is the time
-//! since its newest personal access token or machine key was created (or
-//! since the account itself was created, if it has none):
-//!
-//! - **soft**: once older than `gc.soft`, the account is deactivated, then
-//!   every project it created. Deactivated resources are dormant but intact;
-//!   the next credential request from the issuer reactivates them.
-//! - **hard**: once older than `gc.hard`, the account is deactivated as above,
-//!   then its projects are deleted, then the account itself.
-//!
-//! The `creator.*` metadata is authoritative: writing user metadata needs
-//! `user.write`, which the account does not hold, so only zapp writes it. It
-//! is deliberately *not* cross-checked against project membership: a
-//! `PROJECT_OWNER` can remove its own membership, and gating on it would let
-//! an account exempt its project from collection.
+//! Garbage collection of zapp-managed service accounts and their projects:
+//! see docs/how-it-works.md#garbage-collection.
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -96,6 +79,8 @@ async fn collect_account(
 	account: &ManagedAccount,
 	now: OffsetDateTime,
 ) -> anyhow::Result<()> {
+	// No renewal may revive the account between age check and deletes.
+	let _exclusive = zitadel.lock_out_provisioning().await;
 	let last_credential = zitadel.last_credential_issued(org_id, &account.user_id).await?;
 	let Some(last_active) = last_credential.max(account.created_at) else {
 		// Zitadel always reports creation dates; without one there is no
@@ -149,7 +134,11 @@ async fn collect_account(
 mod tests {
 	use std::time::Duration;
 
+	use reqwest::StatusCode;
+	use serde_json::json;
+
 	use super::*;
+	use crate::zitadel::tests::{machine_user, metadata, ok, paths, status, stub};
 
 	fn config() -> GcConfig {
 		GcConfig {
@@ -175,5 +164,54 @@ mod tests {
 	fn future_activity_is_fresh() {
 		let now = OffsetDateTime::UNIX_EPOCH + Duration::from_secs(100 * 3600);
 		assert_eq!(stage(&config(), now, now + Duration::from_secs(3600)), Stage::Fresh);
+	}
+
+	/// The calls one pass makes over an account created in 2000 that never got
+	/// a credential and records project 1 (gone) and project 2 (active).
+	async fn pass(soft: u64, hard: u64) -> Vec<String> {
+		let (zitadel, calls) = stub(|call, _| match call {
+			"POST /v2/users" => ok(json!({"result": [machine_user("10", "zapp/a.example")]})),
+			"POST /management/v1/users/10/metadata/_search" => {
+				metadata(&[("origin", "https://a.example"), ("creator.1", "1"), ("creator.2", "1")])
+			}
+			"GET /management/v1/projects/1" => status(StatusCode::NOT_FOUND),
+			"GET /management/v1/projects/2" => {
+				ok(json!({"project": {"id": "2", "state": "PROJECT_STATE_ACTIVE"}}))
+			}
+			"POST /management/v1/users/10/pats/_search"
+			| "POST /management/v1/users/10/keys/_search"
+			| "POST /v2/users/10/deactivate"
+			| "POST /management/v1/projects/2/_deactivate"
+			| "DELETE /management/v1/projects/2"
+			| "DELETE /v2/users/10" => ok(json!({})),
+			_ => status(StatusCode::IM_A_TEAPOT),
+		})
+		.await;
+		let hours = |n: u64| Duration::from_secs(n * 3600);
+		let config = GcConfig { interval: hours(1), soft: hours(soft), hard: hours(hard) };
+		collect(&config, &zitadel, "1").await.unwrap();
+		paths(&calls)
+	}
+
+	const DEACTIVATE: [&str; 8] = [
+		"POST /v2/users",
+		"POST /management/v1/users/10/metadata/_search",
+		"POST /management/v1/users/10/pats/_search",
+		"POST /management/v1/users/10/keys/_search",
+		"POST /v2/users/10/deactivate",
+		"GET /management/v1/projects/1",
+		"GET /management/v1/projects/2",
+		"POST /management/v1/projects/2/_deactivate",
+	];
+
+	#[tokio::test]
+	async fn soft_collection_only_deactivates() {
+		assert_eq!(pass(1, 1_000_000).await, DEACTIVATE);
+	}
+
+	#[tokio::test]
+	async fn hard_collection_deletes_projects_then_the_account() {
+		let deletes = ["DELETE /management/v1/projects/2", "DELETE /v2/users/10"];
+		assert_eq!(pass(1, 1).await, [DEACTIVATE.as_slice(), &deletes].concat());
 	}
 }

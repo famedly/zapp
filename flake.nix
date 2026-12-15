@@ -34,8 +34,13 @@
           ...
         }:
         {
-          # This is a Rust project, so default to the Rust devshell.
-          devShells.default = config.devShells.rust;
+          # Everything docs/development.md needs. Not the `rust` shell CI uses:
+          # on macOS it cannot link (no libiconv).
+          devShells.default = config.devShells.standards;
+          devshells.standards.packages = [
+            pkgs.cargo-nextest
+            pkgs.kubernetes-helm
+          ];
 
           famedly.standards = {
             rust.projects."." = {
@@ -77,30 +82,6 @@
             # treefmt.toml does not contain nix store paths. The package
             # is put on PATH through the prek wrapper and the devshell.
             settings.formatter.mdformat.command = "mdformat";
-          };
-
-          # Check licensing information (SPDX headers and REUSE.toml)
-          # against the REUSE specification. This runs in CI through
-          # the check-pre-commit-hooks workflow.
-          prek-pre-commit = {
-            package.runtimePkgs = [ pkgs.reuse ];
-
-            workspaces.".".repos = [
-              {
-                repo = "local";
-                hooks = [
-                  {
-                    id = "reuse";
-                    name = "reuse";
-                    description = "Check licensing info for REUSE compliance";
-                    pass_filenames = false;
-
-                    entry = "reuse lint";
-                    language = "system";
-                  }
-                ];
-              }
-            ];
           };
         };
     };

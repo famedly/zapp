@@ -16,19 +16,15 @@ from pathlib import Path
 OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(tempfile.mkdtemp())
 
 SKINS = {
-    "": dict(paper="#f2f4f9", ink="#18202b", ink_rgb="24,32,43", muted="#525a68", muted_rgb="82,90,104",
-             soft="#636c7d", accent="#4f46e5", tint="rgba(79,70,229,0.08)", link="#0369a1", backend="#ffffff"),
-    "-dark": dict(paper="#0b0e13", ink="#eaedf4", ink_rgb="234,237,244", muted="#b4bcc8", muted_rgb="180,188,200",
-                  soft="#9ca3af", accent="#818cf8", tint="rgba(129,140,248,0.12)", link="#38bdf8", backend="#18202b"),
+    "": dict(paper="#f2f4f9", ink="#18202b", muted="#525a68",
+             soft="#636c7d", accent="#4f46e5", tint="rgba(79,70,229,0.08)", backend="#ffffff"),
+    "-dark": dict(paper="#0b0e13", ink="#eaedf4", muted="#b4bcc8",
+                  soft="#9ca3af", accent="#818cf8", tint="rgba(129,140,248,0.12)", backend="#18202b"),
 }
 
 SANS = "'IBM Plex Sans', system-ui, sans-serif"
 MONO = "'IBM Plex Mono', ui-monospace, monospace"
 SERIF = "'IBM Plex Serif', serif"
-
-
-def ink_a(s, a):
-    return f"rgba({s['ink_rgb']},{a})"
 
 
 def node(s, x, y, w, h, name, sub=None, kind="backend"):
@@ -48,15 +44,14 @@ def node(s, x, y, w, h, name, sub=None, kind="backend"):
     return "\n        ".join(out)
 
 
-def caps_label(s, x, y, w, text, color=None):
+def caps_label(s, x, y, w, text):
     return (f'<rect x="{x}" y="{y}" width="{w}" height="12" rx="2" fill="{s["paper"]}"/>\n        '
-            f'<text x="{x + w / 2:g}" y="{y + 9}" fill="{color or s["soft"]}" font-size="8" font-family="{MONO}" '
+            f'<text x="{x + w / 2:g}" y="{y + 9}" fill="{s["soft"]}" font-size="8" font-family="{MONO}" '
             f'text-anchor="middle" letter-spacing="0.06em">{text}</text>')
 
 
-def path(d, color, marker, width="1.2", dash=None):
-    dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
-    return f'<path d="{d}" fill="none" stroke="{color}" stroke-width="{width}"{dash_attr} marker-end="url(#{marker})"/>'
+def path(s, d):
+    return f'<path d="{d}" fill="none" stroke="{s["muted"]}" stroke-width="1.2" marker-end="url(#arrow)"/>'
 
 
 def page(s, slug, w, h, eyebrow, h1, title, desc, body):
@@ -125,8 +120,6 @@ def page(s, slug, w, h, eyebrow, h1, title, desc, body):
         <desc id="{slug}-desc">{desc}</desc>
         <defs>
           <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="{s['muted']}"/></marker>
-          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="{s['accent']}"/></marker>
-          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="{s['link']}"/></marker>
         </defs>
 
         <rect width="100%" height="100%" fill="{s['paper']}"/>
@@ -146,40 +139,26 @@ DESC = (
     'A client presents a token of its own issuer to zapp. zapp verifies the token at that issuer and creates a project and a service account in Zitadel. The client gets a credential for it and uses Zitadel itself.'
 )
 WIDTH, HEIGHT = 960, 280
-# The clusters themselves are the subject.
-ACCENT_ZONES = False
-# (x, y, width, height, text, width of the text)
-ZONES = []
 # (x, y, width, height, name, subtitle, "focal" for this repository's own service)
 NODES = [(56, 56, 200, 56, 'Client', 'e.g. Account Discovery', 'backend'),
  (380, 56, 200, 56, 'zapp', 'provisions a Zitadel project', 'focal'),
  (704, 56, 200, 56, 'Zitadel', 'project and service account', 'backend'),
  (380, 152, 200, 56, "The client's issuer", "e.g. its cluster's service accounts", 'backend')]
-# (SVG path, "link" for the contract between the clusters)
-EDGES = [('M 256,84 H 380', 'plain'),
- ('M 580,84 H 704', 'plain'),
- ('M 480,112 V 152', 'plain'),
- ('M 156,112 V 236 Q 156,244 164,244 H 796 Q 804,244 804,236 V 112', 'plain')]
-# (x, y, width, text, kind)
-LABELS = [(296, 66, 40, 'TOKEN', 'plain'),
- (608, 66, 62, 'PROVISION', 'plain'),
- (488, 126, 46, 'VERIFY', 'plain'),
- (624, 238, 118, 'USES ITS CREDENTIAL', 'plain')]
-
-def zone(s, x, y, w, h, text, lw):
-    stroke, color = (s["accent"], s["accent"]) if ACCENT_ZONES else (ink_a(s, 0.10), s["soft"])
-    return (f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="none" stroke="{stroke}" stroke-width="0.8"/>\n        '
-            f'<rect x="{x + 12}" y="{y + 4}" width="{lw}" height="12" rx="2" fill="{s["paper"]}"/>\n        '
-            f'<text x="{x + 12 + lw / 2:g}" y="{y + 13}" fill="{color}" font-size="7" font-family="{MONO}" '
-            f'text-anchor="middle" letter-spacing="0.14em">{text}</text>')
+# SVG paths
+EDGES = ['M 256,84 H 380',
+ 'M 580,84 H 704',
+ 'M 480,112 V 152',
+ 'M 156,112 V 236 Q 156,244 164,244 H 796 Q 804,244 804,236 V 112']
+# (x, y, width, text)
+LABELS = [(296, 66, 40, 'TOKEN'),
+ (608, 66, 62, 'PROVISION'),
+ (488, 126, 46, 'VERIFY'),
+ (624, 238, 118, 'USES ITS CREDENTIAL')]
 
 
 def diagram(s):
-    parts = [zone(s, *z) for z in ZONES]
-    for d, kind in EDGES:
-        parts.append(path(d, s["link"], "arrow-link", "1.4") if kind == "link" else path(d, s["muted"], "arrow"))
-    for x, y, w, text, kind in LABELS:
-        parts.append(caps_label(s, x, y, w, text, s["link"] if kind == "link" else None))
+    parts = [path(s, d) for d in EDGES]
+    parts += [caps_label(s, *label) for label in LABELS]
     parts += [node(s, *n) for n in NODES]
     return "\n\n        ".join(parts)
 
