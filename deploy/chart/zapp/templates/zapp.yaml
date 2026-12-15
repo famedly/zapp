@@ -75,7 +75,7 @@ spec:
       labels:
         {{- include "zapp.selectorLabels" . | nindent 8 }}
       annotations:
-        checksum/config: {{ toJson (list $c .Values.grants $url) | sha256sum | trunc 16 }}
+        checksum/config: {{ toJson (list $c .Values.grants $url) | sha256sum | trunc 16 | quote }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
