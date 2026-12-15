@@ -4,11 +4,14 @@
 
 { config, ... }:
 let
-  allowed-actions = config.famedly.standards.allowed-action-versions;
+  inherit (config.famedly.standards.ci) steps;
+  devshell = "nix develop .#rust --command bash -e {0}";
 in
 {
   perSystem.githubActions.workflows.tests = {
     name = "Run tests";
+
+    permissions.contents = "read";
 
     on.pullRequest = {
       branches = [ "**" ];
@@ -29,16 +32,23 @@ in
     jobs.nextest = {
       runsOn = "ubuntu-26.04-arm";
 
-      steps = [
-        { uses = allowed-actions."actions/checkout".uses; }
-        { uses = allowed-actions."cachix/install-nix-action".uses; }
+      timeoutMinutes = 30;
 
-        {
-          name = "Run tests";
-          shell = "nix develop .#rust --command bash {0}";
-          run = "cargo nextest run --all-targets --all-features";
-        }
-      ];
+      steps =
+        steps.checkout
+        ++ steps.installNix
+        ++ [
+          {
+            name = "Run tests";
+            shell = devshell;
+            run = "cargo nextest run --all-targets --all-features";
+          }
+          {
+            name = "Run clippy";
+            shell = devshell;
+            run = "cargo clippy --all-targets -- -D warnings";
+          }
+        ];
     };
   };
 }

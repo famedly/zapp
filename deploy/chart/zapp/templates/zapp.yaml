@@ -2,7 +2,7 @@
 
 SPDX-License-Identifier: AGPL-3.0-or-later
 */}}
-{{- $name := include "zapp.fullname" . }}
+{{- $name := .Release.Name }}
 {{- $c := .Values.config }}
 {{- $z := .Values.zitadel }}
 {{- $t := .Values.trust.configMap }}
@@ -26,9 +26,23 @@ data:
     default_duration = {{ $c.defaultDuration | toJson }}
 
     [verification]
-    audience = {{ $c.audience | toJson }}
+    audience = {{ required "config.audience is required: a value unique to this zapp instance, e.g. its public URL" $c.audience | toJson }}
     timeout_secs = {{ int $c.timeoutSecs }}
+    {{- with $c.gc }}
+
+    [gc]
+    {{- with .interval }}
+    interval = {{ . | toJson }}
+    {{- end }}
+    soft = {{ required "config.gc.soft is required when config.gc is set" .soft | toJson }}
+    hard = {{ required "config.gc.hard is required when config.gc is set" .hard | toJson }}
+    {{- end }}
     {{- range .Values.grants }}
+    {{- range $key, $_ := . }}
+    {{- if not (has $key (list "pattern" "duration" "instance_roles" "subject")) }}
+    {{- fail (printf "grants[] has unknown key %q: allowed are pattern, duration, instance_roles, subject" $key) }}
+    {{- end }}
+    {{- end }}
 
     [[grants]]
     pattern = {{ required "grants[].pattern is required" .pattern | toJson }}
@@ -38,6 +52,9 @@ data:
     {{- end }}
     {{- with .instance_roles }}
     instance_roles = {{ . | toJson }}
+    {{- end }}
+    {{- with .subject }}
+    subject = {{ . | toJson }}
     {{- end }}
     {{- end }}
 ---

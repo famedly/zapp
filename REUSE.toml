@@ -4,7 +4,7 @@
 
 version = 1
 
-# Generated files
+# Files that cannot carry a header of their own
 [[annotations]]
 SPDX-FileCopyrightText = "2026 Famedly GmbH (info@famedly.com)"
 SPDX-License-Identifier = "AGPL-3.0-or-later"
@@ -12,12 +12,7 @@ path = [
   "Cargo.lock",
   "flake.lock",
   ".gitignore",
-  ".gitattributes",
-  ".pre-commit-config.yaml",
-  ".github/workflows/*.yml",
-  "treefmt.toml",
-  "rustfmt.toml",
-  ".direnv/*",
+  ".github/workflows/chart.yml",
   # Exported from docs/diagrams/gen.py.
   "docs/images/*.png",
 ]

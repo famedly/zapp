@@ -34,17 +34,21 @@ organization:
 
 # zapp.toml (docs/configuration.md).
 config:
-  # Audience the clients' tokens must carry.
-  audience: zapp
+  # Required: the audience the clients' tokens must carry, unique to this
+  # zapp, e.g. its public URL.
+  audience: ""
   # Credential lifetime when a grant sets none.
   defaultDuration: 24h
   # Prefix of the service accounts and projects it creates.
   accountPrefix: zapp/
   # Seconds for discovery, introspection and JWKS requests.
   timeoutSecs: 10
+  # Optional garbage collection, off when empty: {interval?, soft, hard},
+  # e.g. {soft: 48h, hard: 72h}. soft must cover the longest duration.
+  gc: {}
 
-# Grants, first match wins: {pattern, duration?, instance_roles?}, keys as in
-# zapp.toml. instance_roles need an exact pattern.
+# Grants, first match wins: {pattern, duration?, instance_roles?, subject?},
+# keys as in zapp.toml. instance_roles need an exact pattern and a subject.
 grants: []
 
 # Optional: a CA bundle (PEM) to trust instead of the image's, for a Zitadel
@@ -68,7 +72,7 @@ httpRoute:
 
 # Image of the init container that fills in the organisation ID; any image
 # with sh and sed.
-renderImage: alpine:3.22
+renderImage: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 
 resources:
   requests:

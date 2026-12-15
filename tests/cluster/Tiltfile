@@ -13,8 +13,9 @@
 # reconcile. `tilt down` removes the annotation, and platform-gitops' state
 # returns.
 
-# wait-for-release.sh waits up to five minutes, far beyond Tilt's default of 30 seconds.
-update_settings(k8s_upsert_timeout_secs=330)
+# The outer bound, for when Flux never attempts the release: a failed rollout
+# ends earlier, with Ready=False after Flux's 5m HelmRelease timeout.
+update_settings(k8s_upsert_timeout_secs=600)
 
 allow_k8s_contexts(["kind-control", "kind-data-1"])
 if k8s_context() not in ["kind-control", "kind-data-1"]:
@@ -54,7 +55,6 @@ objects = "ocirepository/" + release + " helmrelease/" + release
 k8s_custom_deploy(
     "zapp",
     apply_cmd=" && ".join([
-        "set -e",
         kubectl + " annotate " + objects + " --overwrite kustomize.toolkit.fluxcd.io/reconcile=disabled >&2",
         "version=0.1.0-tilt.$(date +%s)",
         "out=$(mktemp -d)",
@@ -63,10 +63,9 @@ k8s_custom_deploy(
         "rm -rf $out",
         kubectl + " patch ocirepository " + release + " --type merge " +
         "-p '{\"spec\":{\"ref\":{\"tag\":\"'$version'\"}}}' >&2",
-        # The image exists only on the node, so never pull it.
         kubectl + " patch helmrelease " + release + " --type merge " +
         "-p '{\"spec\":{\"values\":{\"image\":{\"repository\":\"'${TILT_IMAGE_0%:*}'\"," +
-        "\"tag\":\"'${TILT_IMAGE_0##*:}'\",\"pullPolicy\":\"IfNotPresent\"}}}}' >&2",
+        "\"tag\":\"'${TILT_IMAGE_0##*:}'\"}}}}' >&2",
         "t=$(date +%s)",
         kubectl + " annotate ocirepository " + release + " --overwrite reconcile.fluxcd.io/requestedAt=$t >&2",
         kubectl + " annotate helmrelease " + release + " --overwrite reconcile.fluxcd.io/requestedAt=$t >&2",

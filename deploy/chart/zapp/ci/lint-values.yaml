@@ -12,9 +12,19 @@ zitadel:
 organization:
   configMap:
     name: identity-admin-org
+config:
+  audience: https://k8s.data-1.example.com/zapp/
+  gc:
+    interval: 10m
+    soft: 48h
+    hard: 72h
 grants:
   - pattern: https://k8s.global.example.com
     duration: 12h
     instance_roles: [IAM_OWNER_VIEWER]
+    subject: system:serviceaccount:identity:account-discovery
+trust:
+  configMap:
+    name: private-ca
 httpRoute:
   host: k8s.data-1.example.com
