@@ -34,10 +34,13 @@
           ...
         }:
         {
-          # This is a Rust project, so default to the Rust devshell.
-          devShells.default = config.devShells.rust;
-          # For the chart checks in docs/development.md.
-          devshells.rust.packages = [ pkgs.kubernetes-helm ];
+          # Everything docs/development.md needs. Not the `rust` shell CI uses:
+          # on macOS it cannot link (no libiconv).
+          devShells.default = config.devShells.standards;
+          devshells.standards.packages = [
+            pkgs.cargo-nextest
+            pkgs.kubernetes-helm
+          ];
 
           famedly.standards = {
             rust.projects."." = {

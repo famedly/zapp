@@ -41,7 +41,7 @@ config:
   defaultDuration: 24h
   # Prefix of the service accounts and projects it creates.
   accountPrefix: zapp/
-  # Seconds for discovery, introspection and JWKS requests.
+  # Seconds for discovery and JWKS requests.
   timeoutSecs: 10
   # Optional garbage collection, off when empty: {interval?, soft, hard},
   # e.g. {soft: 48h, hard: 72h}. soft must cover the longest duration.
