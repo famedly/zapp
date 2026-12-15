@@ -33,6 +33,12 @@ use url::Url;
 
 use crate::config::ZitadelConfig;
 
+/// The name zapp derives for an issuer is held by an account or project it
+/// must not take over; only an operator can resolve that.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}; refusing to take it over")]
+pub struct NameTaken(String);
+
 /// Administrator role of a user on a project.
 const PROJECT_OWNER: &str = "PROJECT_OWNER";
 
@@ -302,18 +308,22 @@ impl ZitadelClient {
 		let user = self.find_user_named(name, org_id).await?.with_context(|| {
 			format!("service account {name} exists according to Zitadel but cannot be found")
 		})?;
-		anyhow::ensure!(
-			user.machine().is_some(),
-			"user {name} exists but is not a service account; refusing to take it over"
-		);
+		if user.machine().is_none() {
+			return Err(
+				NameTaken(format!("user {name} exists but is not a service account")).into()
+			);
+		}
 		let user_id = user.user_id().cloned().context("Zitadel returned a user without id")?;
 
 		let mut metadata = self.user_metadata(&user_id, org_id).await?;
 		match metadata.get(METADATA_ORIGIN) {
 			Some(owner) if owner == issuer => {}
-			Some(owner) => anyhow::bail!(
-				"service account {name} ({user_id}) belongs to issuer {owner}; refusing to take it over"
-			),
+			Some(owner) => {
+				return Err(NameTaken(format!(
+					"service account {name} ({user_id}) belongs to issuer {owner}"
+				))
+				.into());
+			}
 			// zapp's own create that failed before stamping origin.
 			None => {
 				self.set_user_metadata(&user_id, org_id, &[(METADATA_ORIGIN, issuer)]).await?;
@@ -374,11 +384,11 @@ impl ZitadelClient {
 			if let Some(owner) = accounts.iter().find(|account| {
 				account.user_id != user_id && account.project_ids.contains(&project_id)
 			}) {
-				anyhow::bail!(
-					"project {name} ({project_id}) belongs to service account {} of issuer {}; refusing to take it over",
-					owner.user_id,
-					owner.origin
-				);
+				return Err(NameTaken(format!(
+					"project {name} ({project_id}) belongs to service account {} of issuer {}",
+					owner.user_id, owner.origin
+				))
+				.into());
 			}
 			// Unrecorded: zapp's own create that failed before recording it.
 			self.record_creator(org_id, user_id, &project_id).await?;
@@ -1044,6 +1054,7 @@ pub(crate) mod tests {
 
 		let error = provision(&zitadel).await.unwrap_err();
 		assert!(error.to_string().contains("not a service account"), "{error:#}");
+		assert!(error.is::<NameTaken>(), "{error:#}");
 		assert_eq!(paths(&calls), ["POST /management/v1/users/machine", "POST /v2/users"]);
 	}
 
@@ -1061,6 +1072,7 @@ pub(crate) mod tests {
 
 		let error = provision(&zitadel).await.unwrap_err();
 		assert!(error.to_string().contains("belongs to issuer https://b.example"), "{error:#}");
+		assert!(error.is::<NameTaken>(), "{error:#}");
 		assert_eq!(
 			paths(&calls),
 			[
@@ -1104,6 +1116,7 @@ pub(crate) mod tests {
 
 		let error = provision(&zitadel).await.unwrap_err();
 		assert!(error.to_string().contains("belongs to service account 20"), "{error:#}");
+		assert!(error.is::<NameTaken>(), "{error:#}");
 		assert_eq!(
 			paths(&calls),
 			[

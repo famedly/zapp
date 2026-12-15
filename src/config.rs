@@ -406,9 +406,9 @@ org_id = "123456789012345678"
 	fn rejects_unknown_keys() {
 		for (known, unknown) in [
 			("[verification]", "[garbage_collection]\n[verification]"),
-			("key_file =", "acount_prefix = \"x/\"\nkey_file ="),
-			("audience =", "audiance = \"x\"\naudience ="),
-			("org_id =", "durration = \"1h\"\norg_id ="),
+			("key_file =", "prefix = \"x/\"\nkey_file ="),
+			("audience =", "audiences = [\"x\"]\naudience ="),
+			("org_id =", "lifetime = \"1h\"\norg_id ="),
 		] {
 			assert!(parse(&MINIMAL.replace(known, unknown)).is_err(), "{unknown}");
 		}

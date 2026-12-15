@@ -18,7 +18,7 @@ use tracing::{info, warn};
 use crate::{
 	policy::StaticResolver,
 	verify::{DomainVerifier, VerifyError, parse_claims},
-	zitadel::{Credential, CredentialType, ZitadelClient},
+	zitadel::{Credential, CredentialType, NameTaken, ZitadelClient},
 };
 
 /// Where this server's source lives, as served to clients.
@@ -122,6 +122,7 @@ enum ApiError {
 	Verify(VerifyError),
 	NotEntitled(String),
 	WrongSubject(String),
+	NameTaken(NameTaken),
 	Zitadel(anyhow::Error),
 }
 
@@ -164,6 +165,14 @@ impl IntoResponse for ApiError {
 				"issuer_not_entitled",
 				format!("issuer {issuer} is entitled for another subject only"),
 			),
+			ApiError::NameTaken(e) => {
+				warn!("{e}");
+				(
+					StatusCode::CONFLICT,
+					"name_taken",
+					"this issuer's service account or project name is held by another account; an operator has to resolve it".to_string(),
+				)
+			}
 			ApiError::Zitadel(e) => {
 				warn!("zitadel error: {e:#}");
 				(
@@ -221,7 +230,10 @@ async fn issue_credentials(
 			query.credential_type,
 		)
 		.await
-		.map_err(ApiError::Zitadel)?;
+		.map_err(|e| match e.downcast::<NameTaken>() {
+			Ok(taken) => ApiError::NameTaken(taken),
+			Err(e) => ApiError::Zitadel(e),
+		})?;
 
 	info!(
 		"issued {:?} for service account {} ({}) owning project {} in org {} with instance roles {:?} for issuer {issuer} (expires_at {})",
