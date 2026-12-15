@@ -229,11 +229,7 @@ async fn issue_credentials(
 	);
 	let (secret, key) = match provisioned.credential {
 		Credential::Pat(token) => (Some(token), None),
-		Credential::Key(key_file) => {
-			let key = serde_json::from_str(&key_file)
-				.map_err(|e| ApiError::Zitadel(anyhow::anyhow!("machine key is not JSON: {e}")))?;
-			(None, Some(key))
-		}
+		Credential::Key(key) => (None, Some(key)),
 	};
 	Ok(Json(CredentialsResponse {
 		issuer,
