@@ -17,8 +17,9 @@ pub struct Entitlement {
 	pub instance_roles: Vec<String>,
 }
 
-/// Resolves a verified issuer origin (scheme + domain + port) and path to
-/// an entitlement.
+/// Resolves an issuer origin (scheme + domain + port) and path to an
+/// entitlement. Asked before the issuer is contacted and again once it is
+/// verified.
 ///
 /// Today this is backed by statically configured patterns. In the future,
 /// implementations may query a third-party server for dynamic issuer

@@ -31,6 +31,9 @@
             export AWS_LC_SYS_USE_SYSTEM=0
           '';
 
+          # The tests build HTTP clients, which fail without CA certificates.
+          nativeCheckInputs = [ pkgs.cacert ];
+
           # ensure that the flake is always built from a clean tree, so
           # the binary contains the correct commit hash to fulfill AGPL requirements
           env.GIT_COMMIT_HASH = inputs.self.rev;
