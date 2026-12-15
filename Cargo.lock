@@ -2622,6 +2622,7 @@ name = "zapp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "famedly-zitadel-rust-client",

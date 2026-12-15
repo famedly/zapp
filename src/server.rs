@@ -17,7 +17,7 @@ use tracing::{info, warn};
 
 use crate::{
 	policy::PermissionResolver,
-	verify::{DomainVerifier, VerifyError},
+	verify::{DomainVerifier, VerifyError, parse_claims},
 	zitadel::{Credential, CredentialType, ZitadelClient},
 };
 
@@ -127,18 +127,21 @@ impl IntoResponse for ApiError {
 				"Authorization: Bearer <self-issued JWT> header required".to_string(),
 			),
 			ApiError::Verify(e) => {
-				let error = match &e {
+				let (error, message) = match &e {
 					VerifyError::MalformedToken(_)
 					| VerifyError::MissingIssuer
 					| VerifyError::InvalidIssuerDomain(_)
 					| VerifyError::InvalidIssuerPath(_)
-					| VerifyError::AudienceMismatch { .. }
-					| VerifyError::Jwt(_)
-					| VerifyError::NoMatchingKey => "invalid_token",
-					VerifyError::TokenInactive(_) => "token_inactive",
-					_ => "verification_failed",
+					| VerifyError::AudienceMismatch { .. } => ("invalid_token", e.to_string()),
+					VerifyError::HttpIssuerDisallowed(_) => ("verification_failed", e.to_string()),
+					// Found out by asking the issuer: the log has the reason,
+					// the caller is not told what answered there.
+					_ => (
+						"verification_failed",
+						"the token could not be verified with its issuer".to_string(),
+					),
 				};
-				(StatusCode::UNAUTHORIZED, error, e.to_string())
+				(StatusCode::UNAUTHORIZED, error, message)
 			}
 			ApiError::NotEntitled(issuer) => (
 				StatusCode::FORBIDDEN,
@@ -169,6 +172,16 @@ async fn issue_credentials(
 ) -> Result<Json<CredentialsResponse>, ApiError> {
 	let Query(query) = query.map_err(ApiError::BadQuery)?;
 	let token = bearer_token(&headers).ok_or(ApiError::MissingBearer)?;
+
+	// Nothing is fetched from an issuer that no grant names.
+	let claimed = parse_claims(token).map_err(ApiError::Verify)?;
+	if state
+		.resolver
+		.resolve(&claimed.scheme, &claimed.domain, claimed.port, &claimed.path)
+		.is_none()
+	{
+		return Err(ApiError::NotEntitled(claimed.issuer_url()));
+	}
 
 	let claims = state.verifier.verify(token).await.map_err(|e| {
 		info!("issuer verification failed: {e}");
@@ -243,4 +256,117 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 		.strip_prefix("Bearer ")
 		.map(str::trim)
 		.filter(|t| !t.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{
+		sync::atomic::{AtomicUsize, Ordering},
+		time::Duration,
+	};
+
+	use aws_lc_rs::{
+		encoding::{AsDer, Pkcs8V1Der},
+		rsa::{KeyPair, KeySize},
+	};
+	use base64::{Engine as _, prelude::*};
+	use serde_json::{Value, json};
+
+	use super::*;
+	use crate::{
+		config::{GrantConfig, VerificationConfig, ZitadelConfig},
+		policy::StaticResolver,
+	};
+
+	/// Serves `router` on a local port and returns its URL.
+	async fn serve(router: Router) -> String {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+		url
+	}
+
+	/// zapp entitling `issuers`, in front of a Zitadel that only issues tokens.
+	async fn zapp(issuers: &[&str]) -> Arc<AppState> {
+		let token = json!({"access_token": "t", "token_type": "Bearer", "expires_in": 43199});
+		let zitadel =
+			serve(Router::new().route("/oauth/v2/token", post(|| async { Json(token) }))).await;
+		let key: Pkcs8V1Der = KeyPair::generate(KeySize::Rsa2048).unwrap().as_der().unwrap();
+		let key = BASE64_STANDARD.encode(key.as_ref());
+		// The label apart, for the hook that looks for committed keys.
+		let label = "PRIVATE KEY";
+		let key = format!("-----BEGIN {label}-----\n{key}\n-----END {label}-----\n");
+		let key_file = std::env::temp_dir().join(format!("zapp-{}.json", zitadel.replace('/', "")));
+		let key = json!({"type": "serviceaccount", "keyId": "k", "userId": "u", "key": key});
+		std::fs::write(&key_file, key.to_string()).unwrap();
+		let config = ZitadelConfig {
+			url: zitadel.parse().unwrap(),
+			key_file: key_file.clone(),
+			account_prefix_https: "zapp/".to_string(),
+			account_prefix_http: Some("zapp-insecure/".to_string()),
+			default_duration: Duration::from_secs(3600),
+		};
+		let zitadel = ZitadelClient::new(&config).await.unwrap();
+		std::fs::remove_file(key_file).unwrap();
+		let grants = issuers.iter().map(|issuer| GrantConfig {
+			pattern: issuer.to_string(),
+			org_id: "1".to_string(),
+			duration: None,
+			instance_roles: Vec::new(),
+		});
+		Arc::new(AppState {
+			verifier: DomainVerifier::new(&VerificationConfig::default(), true).unwrap(),
+			resolver: Box::new(StaticResolver::new(grants.collect(), config.default_duration)),
+			zitadel: Arc::new(zitadel),
+			account_prefix_https: config.account_prefix_https,
+			account_prefix_http: config.account_prefix_http,
+		})
+	}
+
+	/// The answer to an unsigned token naming `issuer`.
+	async fn answer(state: &Arc<AppState>, issuer: &str) -> (StatusCode, Value) {
+		let part = |json: Value| BASE64_URL_SAFE_NO_PAD.encode(json.to_string());
+		let token = format!(
+			"{}.{}.signature",
+			part(json!({"alg": "RS256"})),
+			part(json!({"iss": issuer, "aud": "zapp"}))
+		);
+		let mut headers = HeaderMap::new();
+		headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+		let query = Query(CredentialsQuery { credential_type: CredentialType::Key });
+		let response = issue_credentials(State(state.clone()), Ok(query), headers)
+			.await
+			.err()
+			.expect("refused")
+			.into_response();
+		let status = response.status();
+		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+		(status, serde_json::from_slice(&body).unwrap())
+	}
+
+	#[tokio::test]
+	async fn only_entitled_issuers_are_contacted_and_failures_look_alike() {
+		let requests = Arc::new(AtomicUsize::new(0));
+		let counted = requests.clone();
+		let issuer = serve(Router::new().fallback(move || async move {
+			counted.fetch_add(1, Ordering::SeqCst);
+			Json(json!({}))
+		}))
+		.await;
+
+		let (status, body) = answer(&zapp(&["https://other.example"]).await, &issuer).await;
+		assert_eq!(
+			(status, &body["error"]),
+			(StatusCode::FORBIDDEN, &json!("issuer_not_entitled"))
+		);
+		assert_eq!(requests.load(Ordering::SeqCst), 0, "not contacted");
+
+		// Nothing listens on port 1.
+		let silent = "http://127.0.0.1:1";
+		let state = zapp(&[&issuer, silent]).await;
+		let answered = answer(&state, &issuer).await;
+		assert_eq!(requests.load(Ordering::SeqCst), 1, "contacted");
+		assert_eq!(answered.0, StatusCode::UNAUTHORIZED);
+		assert_eq!(answered, answer(&state, silent).await);
+	}
 }

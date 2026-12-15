@@ -7,9 +7,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 # How it works
 
 A client proves ownership of an issuer URL using a **JWT** bearer token. zapp
-extracts the issuer from the token's `iss` claim and fetches
-`{issuer}/.well-known/openid-configuration`. The metadata decides how the token
-is verified:
+extracts the issuer from the token's `iss` claim and, only if a configured
+pattern matches it, fetches `{issuer}/.well-known/openid-configuration`. The
+metadata decides how the token is verified:
 
 - If it advertises an **`introspection_endpoint`** (RFC 7662), the token is
   posted there and must be reported `active`.
@@ -39,6 +39,7 @@ request, a machine key. With that the client can manage its project
 client                         zapp                        client's issuer       Zitadel
   |  POST /v1/credentials        |                                |                |
   |  Bearer <self-issued JWT> -> |                                |                |
+  |                              | match issuer against patterns  |                |
   |                              | GET {iss}/.well-known/         |                |
   |                              |   openid-configuration ------> |                |
   |                              | introspection_endpoint set?    |                |
@@ -46,7 +47,6 @@ client                         zapp                        client's issuer      
   |                              |     { "active": true } <------ |                |
   |                              | else: GET <jwks_uri> --------> |                |
   |                              |   check signature, aud, exp    |                |
-  |                              | match issuer against patterns  |                |
   |                              | create project (409: adopt, reactivate) ------> |
   |                              | create service account (409: adopt) ----------> |
   |                              | set origin / creator.<project> metadata -----> |
@@ -100,10 +100,10 @@ Either credential acts as the service account `username`, which owns the project
 `project_id` (named `username` as well) in the grant's organisation, on the
 Zitadel instance at `zitadel_url`.
 
-Errors: `400` (`invalid_query`: unknown `type`), `401` (token
-missing/invalid/inactive, verification failure), `403` (`issuer_not_entitled`:
-no configured pattern matches), `502` (Zitadel unreachable or rejected the
-request).
+Errors: `400` (`invalid_query`: unknown `type`), `401` (token missing/invalid;
+`verification_failed` if the check with the issuer failed, whose reason only
+zapp's log has), `403` (`issuer_not_entitled`: no configured pattern matches),
+`502` (Zitadel unreachable or rejected the request).
 
 Renewal: simply call the endpoint again. zapp adopts the existing service
 account and project (reactivating them if garbage collection has deactivated
