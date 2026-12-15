@@ -11,10 +11,10 @@ Read `docs/how-it-works.md` first: the trust model decides what zapp may do.
 This repository's line is `next`. `main` and `dev` belong to famedly/zapp#1;
 change them only there.
 
-Before you claim something works, run the checks in `docs/development.md` inside
-`nix develop`. A change to the chart or to how zapp talks to Zitadel also needs
-`tests/cluster` (Tilt against platform-gitops' local kind environment), and
-platform-gitops' `local/smoke.sh` must pass.
+Before you claim something works, run the checks in `docs/development.md`. A
+change to the chart or to how zapp talks to Zitadel also needs `tests/cluster`
+(Tilt against platform-gitops' local kind environment), and platform-gitops'
+`local/smoke.sh` must pass.
 
 The chart lives in `deploy/chart`, so code and chart change in the same pull
 request. `chart.yml` is hand-written; the other workflows are generated from
@@ -24,12 +24,16 @@ request. `chart.yml` is hand-written; the other workflows are generated from
 
 - **Accounts are recognised by `origin` metadata, projects by `creator.*`
   metadata**, never by name or membership, which the account itself can change
-  (docs/how-it-works.md, "Trust model").
-- **`instance_roles` only on grants for an exact issuer.** They reach across
-  every organisation.
+  (docs/how-it-works.md, "Trust model"). A name held by someone else is an
+  error, never adopted.
+- **Every token needs this zapp's own audience**, so it is useless at another
+  zapp.
+- **`instance_roles` only on grants for an exact `https://` issuer and one
+  `subject`.** They reach across every organisation.
 - **The binary carries its commit** (`build.rs`, `GIT_COMMIT_HASH`) for the AGPL
   source link: builds outside git pass it in.
-- **Production patterns are `https://`.** `http://` exists for local tests.
+- **Production patterns are `https://`.** `http://` and `*://` exist for local
+  tests.
 
 ## Writing
 

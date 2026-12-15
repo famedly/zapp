@@ -6,56 +6,55 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 # How it works
 
-A client proves ownership of an issuer URL using a **JWT** bearer token. zapp
-extracts the issuer from the token's `iss` claim and, only if a configured
-pattern matches it, fetches `{issuer}/.well-known/openid-configuration`. The
-metadata decides how the token is verified:
-
-- If it advertises an **`introspection_endpoint`** (RFC 7662), the token is
-  posted there and must be reported `active`.
-- Otherwise, the token's signature is validated against the advertised
-  **`jwks_uri`**. The token must carry the configured audience (`aud`), a valid
-  `exp`, and be signed with an asymmetric algorithm. This fits **Kubernetes
-  service account tokens**: point `--service-account-issuer` at an https URL you
-  own, serve the discovery documents publicly, and mint tokens with
-  `kubectl create token <sa> --audience=zapp` (or a projected volume).
-
-Both endpoints must be on the issuer's own origin (scheme, host and port), and
-zapp follows no redirects. Kubernetes derives `jwks_uri` from the API server's
-address unless `--service-account-jwks-uri` points it at the issuer's host.
-
-The issuer is matched against a configurable ruleset; each rule names the
-Zitadel organisation it entitles to. Keep production patterns on `https://` (an
-http ownership proof can be spoofed on the network) and reserve `http://` for
-local testing.
-
-In exchange, zapp creates in that organisation a **service account** named after
-the issuer, a **project** of the same name, makes the service account **project
-owner**, and returns a credential for it: a personal access token or, on
-request, a machine key. With that the client can manage its project
-(applications, roles, grants, ...) through the Zitadel API on its own.
+A client proves that it owns an issuer URL, with a **JWT** signed by that issuer
+as bearer token. In exchange, zapp creates in Zitadel a **service account** and
+a **project**, makes the account the **project owner**, and returns a credential
+for it. With that the client manages its project (applications, roles, grants,
+...) through the Zitadel API on its own.
 
 ```
 client                         zapp                        client's issuer       Zitadel
   |  POST /v1/credentials        |                                |                |
   |  Bearer <self-issued JWT> -> |                                |                |
-  |                              | match issuer against patterns  |                |
+  |                              | match issuer against grants    |                |
+  |                              | check aud                      |                |
   |                              | GET {iss}/.well-known/         |                |
   |                              |   openid-configuration ------> |                |
-  |                              | introspection_endpoint set?    |                |
-  |                              |   POST token=<JWT> ----------> |                |
-  |                              |     { "active": true } <------ |                |
-  |                              | else: GET <jwks_uri> --------> |                |
-  |                              |   check signature, aud, exp    |                |
-  |                              | create project (409: adopt, reactivate) ------> |
+  |                              | GET <jwks_uri> --------------> |                |
+  |                              | check signature, exp, aud, iss |                |
+  |                              | check sub against the grant    |                |
   |                              | create service account (409: adopt) ----------> |
-  |                              | set origin / creator.<project> metadata -----> |
-  |                              | add PROJECT_OWNER member (409: restore role) -> |
+  |                              | create project (409: adopt) ------------------> |
+  |                              | add PROJECT_OWNER member ---------------------> |
   |                              | create personal access token or key ----------> |
   |  { username, project_id,     |                                |                |
   |    secret | key,             |                                |                |
   |    expires_at } <----------- |                                |                |
 ```
+
+## Verification
+
+zapp asks only issuers that a [grant](configuration.md#grants) matches. It reads
+`{issuer}/.well-known/openid-configuration` and checks the token against the
+keys at its `jwks_uri`:
+
+| What               | Must be                                                          |
+| ------------------ | ---------------------------------------------------------------- |
+| signature          | by one of the issuer's keys, with an asymmetric algorithm        |
+| `aud`              | contains zapp's [audience](configuration.md#audience)            |
+| `exp`              | present and not over                                             |
+| `sub`              | the grant's `subject`, if it has one                             |
+| discovery `issuer` | the token's `iss`                                                |
+| `jwks_uri`         | on the issuer's own origin (scheme, host and port); no redirects |
+
+**Kubernetes service account tokens** fit:
+
+- Point `--service-account-issuer` at an https URL you own and serve the
+  discovery documents there publicly.
+- Point `--service-account-jwks-uri` at the same host. Otherwise `jwks_uri` has
+  the API server's address.
+- Get a token with `kubectl create token <sa> --audience=<zapp's audience>`, the
+  TokenRequest API or a projected volume.
 
 ## API: `POST /v1/credentials[?type=pat|key]`
 
@@ -72,10 +71,8 @@ Query `type` selects the credential:
   access tokens, choosing scopes per request. Only the public key is stored in
   Zitadel, and leaked access tokens die quickly.
 
-The JWT must carry an `iss` claim containing a full `https://` (or `http://` for
-testing) URL — bare domains are rejected, matching OpenID Connect, where `iss`
-is always a URL. The issuer must serve OpenID Connect discovery metadata with
-`introspection_endpoint` (preferred) or `jwks_uri`.
+The token's `iss` must be a full `https://` URL (or `http://` for testing), not
+a bare domain. Its path may hold lower-case letters, digits, `-`, `_` and `.`.
 
 Response `200`:
 
@@ -100,79 +97,87 @@ Either credential acts as the service account `username`, which owns the project
 `project_id` (named `username` as well) in the grant's organisation, on the
 Zitadel instance at `zitadel_url`.
 
-Errors: `400` (`invalid_query`: unknown `type`), `401` (token missing/invalid;
-`verification_failed` if the check with the issuer failed, whose reason only
-zapp's log has), `403` (`issuer_not_entitled`: no configured pattern matches),
-`502` (Zitadel unreachable or rejected the request).
+Errors are JSON, `{"error": "<code>", "message": "..."}`:
 
-Renewal: simply call the endpoint again. zapp adopts the existing service
-account and project (reactivating them if garbage collection has deactivated
-them) and issues a fresh credential; earlier credentials keep working until they
-expire. Everything set up in the project survives.
+| Status | `error`               | When                                                                                |
+| ------ | --------------------- | ----------------------------------------------------------------------------------- |
+| `400`  | `invalid_query`       | unknown `type`                                                                      |
+| `401`  | `missing_token`       | no bearer token                                                                     |
+| `401`  | `invalid_token`       | malformed token, unusable `iss` or wrong `aud`; `message` says which                |
+| `401`  | `verification_failed` | the check with the issuer failed; only zapp's log has the reason                    |
+| `403`  | `issuer_not_entitled` | no grant matches the issuer, or its grant is for another `sub`                      |
+| `409`  | `name_taken`          | someone else holds the issuer's account or project name, see [below](#provisioning) |
+| `502`  | `zitadel_error`       | Zitadel is unreachable or refused                                                   |
+
+To renew, call the endpoint again. zapp keeps the service account, the project
+and everything in it, and issues a new credential. Earlier ones work until they
+expire.
 
 ## Provisioning
 
-Every step is optimistic and converges under concurrent requests:
+The steps can run again and at the same time, and end in the same result:
 
-1. **Create the project** named after the issuer. On `409 Conflict` the existing
-   project of that name is looked up and reactivated if needed.
-1. **Create the service account** of the same name and set metadata on it:
-   `origin = <issuer>` marks it as zapp-managed, `creator.<project id> = 1`
-   records the project it was provisioned for (the ID is in the key, so several
-   can coexist). On `409 Conflict` the existing account is adopted: the metadata
-   is added, it is reactivated or unlocked, and any _other_ project recorded in
-   its `creator.*` keys is deleted, so an account owns exactly one project. zapp
-   refuses to adopt a human user of that name.
-1. **Make it `PROJECT_OWNER`**. On `409 Conflict` (already a member) the role is
-   restored if the account had dropped it.
-1. **Grant instance roles**, only if the grant sets `instance_roles`: the
-   account becomes an instance member with exactly those roles (on
-   `409 Conflict` its roles are overwritten).
-1. **Issue the credential** with the grant's expiry.
+1. **Service account**,
+   [named after the issuer](configuration.md#service-account-and-project-names).
+   Metadata `origin = <issuer>` marks it as zapp's.
+1. **Project** of the same name. Metadata `creator.<project id> = 1` on the
+   account records it.
+1. **Clean up**: any _other_ project in the account's `creator.*` metadata is
+   deleted. An account owns exactly one project.
+1. **`PROJECT_OWNER`** for the account, restored if it dropped the role.
+1. **Instance roles**, if the grant has `instance_roles`: the account holds
+   exactly those.
+1. **Credential**, valid for the grant's `duration`. Then zapp deletes the
+   account's expired tokens and keys.
+
+If the name exists already, zapp looks at the metadata:
+
+| Name held by    | Adopted, and reactivated if needed, when                               | Otherwise        |
+| --------------- | ---------------------------------------------------------------------- | ---------------- |
+| service account | its `origin` is this issuer, or it has none                            | `409 name_taken` |
+| project         | this account's `creator.*` records it, or no other zapp account's does | `409 name_taken` |
+| human user      | never                                                                  | `409 name_taken` |
+
+On `name_taken`, zapp's log says who holds the name. An operator then renames or
+deletes that account or project.
 
 ## Trust model
 
-The issued credential acts as the service account, which holds only
-`PROJECT_OWNER` on its project, plus any `instance_roles` its grant names.
-Instance roles reach across every organisation (`IAM_OWNER_VIEWER`, for example,
-reads all users), so they are only accepted on grants for an exact issuer, never
-on a wildcard pattern. Removing them from a grant does not revoke memberships
-already granted; they go when garbage collection deletes the account, or by
-hand. Tested against Zitadel, that lets it rename itself (`UpdateMyUserName`),
-remove its own project membership and delete its project, but _not_ write its
-own metadata (`SetUserMetadata` needs `user.write`; the auth API has no metadata
-write at all). zapp therefore relies on nothing the account can change:
+The credential acts as the service account. The account holds `PROJECT_OWNER` on
+its project, plus the `instance_roles` of its grant. Tested against Zitadel:
 
-- Accounts are recognised by `origin` metadata, not by name.
-- Projects are tracked by `creator.*` metadata, not by membership. A
-  `PROJECT_OWNER` that removes its own membership does not exempt its project
-  from cleanup; a project deleted by the account is simply found gone.
+| The account can                 | The account cannot                               |
+| ------------------------------- | ------------------------------------------------ |
+| rename itself                   | write its own metadata (that needs `user.write`) |
+| rename or delete its project    |                                                  |
+| drop its own project membership |                                                  |
+
+So zapp trusts the metadata, never a name or a membership:
+
+- An account that takes another issuer's name gets nothing from it: zapp answers
+  that issuer with `name_taken` instead of adopting the account.
+- A project stays in cleanup even when the account leaves it.
+
+Instance roles reach across every organisation: `IAM_OWNER_VIEWER`, for example,
+reads all users. That is why they need an
+[exact issuer and a subject](configuration.md#grants). Removing them from a
+grant does not take them from an existing account: do that by hand, or let
+garbage collection delete the account.
 
 ## Garbage collection
 
-An issuer that stops renewing is presumed gone. With a `[gc]` section, zapp
-periodically scans every organisation named by a grant for machine users
-carrying `origin` metadata and judges their age by the creation time of their
-newest personal access token or machine key (or of the account itself, if it has
-none):
+An issuer that stops renewing is presumed gone. With a `[gc]` section (in the
+chart: `config.gc`), zapp regularly checks every account with `origin` metadata
+in the grants' organisations. Without the section, nothing is collected.
 
-- **soft** (`gc.soft`, e.g. `24h`): the service account is deactivated, then
-  every project recorded in its `creator.*` metadata. Deactivated resources are
-  dormant but intact; the next credential request from the issuer reactivates
-  them.
-- **hard** (`gc.hard`, e.g. `36h`): deactivation as above, then the projects are
-  deleted, then the account.
+The age counts from the newest token or key, or from the account's creation if
+it has none:
 
-With `soft = "24h"` and `hard = "36h"`, an issuer that last got a credential at
-T is deactivated at T+24h and deleted at T+36h (both thresholds are measured
-from the last credential). `gc.soft` must be at least the longest configured
-credential lifetime, so an account is never deactivated while a credential is
-still valid. zapp's service user additionally needs to read user metadata,
-tokens and keys, and delete users and projects in those organisations
-(`ORG_OWNER` covers this).
+| Age       | e.g.  | What happens                                                                             |
+| --------- | ----- | ---------------------------------------------------------------------------------------- |
+| `gc.soft` | `24h` | the service account, then its project, is deactivated; the next request brings both back |
+| `gc.hard` | `36h` | the project, then the service account, is deleted                                        |
 
-## Extension point
-
-Dynamic entitlements: the `PermissionResolver` trait (`src/policy.rs`) is the
-extension point for querying a third-party server about an issuer and
-translating the response to an organisation, complementing the static patterns.
+`gc.soft` must be at least the longest credential lifetime, so no account is
+deactivated while its credential is valid. While zapp collects an account,
+requests wait, so a renewal never meets a half-deleted one.
