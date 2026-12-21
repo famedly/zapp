@@ -3,13 +3,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Inner loop against the kind environment of famedly/platform-gitops (run its
-# `local/up.sh` first, see tests/cluster/README.md): the Flux HelmRelease
-# identity-zapp in the kind cluster control or data-1 gets this checkout's
-# image and chart, keeping the values of platform-gitops/apps/identity/local.
+# `local/up.sh` first, see tests/cluster/README.md): the release identity-zapp
+# in the kind cluster control or data-1 gets this checkout's image and chart,
+# keeping the values of platform-gitops/apps/identity.
 #
-# The OCIRepository and HelmRelease leave gitops' reconciliation through the
-# annotation kustomize.toolkit.fluxcd.io/reconcile=disabled, not by suspending:
-# a suspended Kustomization would be resumed by its parent at the next
+# The identity chart renders that release from its own values, so the chart
+# and the image are set there, in the HelmRelease identity. It leaves gitops'
+# reconciliation through the annotation
+# kustomize.toolkit.fluxcd.io/reconcile=disabled, not by suspending: a
+# suspended Kustomization would be resumed by its parent at the next
 # reconcile. `tilt down` removes the annotation, and platform-gitops' state
 # returns.
 
@@ -24,7 +26,10 @@ if k8s_context() not in ["kind-control", "kind-data-1"]:
 root = "../.."
 chart = root + "/deploy/chart/zapp"
 image = "registry.famedly.net/zapp/zapp"
+# The identity unit's names: its own release, and <prefix>-zapp, which it
+# renders from zapp.version and zapp.values.
 namespace = "identity"
+unit = "helmrelease/identity"
 release = "identity-zapp"
 # Where the host pushes to the local registry (platform-gitops local/lib.sh);
 # the OCIRepository pulls the same artifact as famedly-zot:5050.
@@ -50,33 +55,28 @@ custom_build(
 )
 
 kubectl = "kubectl -n " + namespace
-objects = "ocirepository/" + release + " helmrelease/" + release
 
 k8s_custom_deploy(
     "zapp",
     apply_cmd=" && ".join([
-        kubectl + " annotate " + objects + " --overwrite kustomize.toolkit.fluxcd.io/reconcile=disabled >&2",
+        kubectl + " annotate " + unit + " --overwrite kustomize.toolkit.fluxcd.io/reconcile=disabled >&2",
         "version=0.1.0-tilt.$(date +%s)",
         "out=$(mktemp -d)",
         "helm package " + chart + " --version $version --destination $out >&2",
         "helm push $out/zapp-$version.tgz oci://" + registry + " --plain-http >&2",
         "rm -rf $out",
-        kubectl + " patch ocirepository " + release + " --type merge " +
-        "-p '{\"spec\":{\"ref\":{\"tag\":\"'$version'\"}}}' >&2",
-        kubectl + " patch helmrelease " + release + " --type merge " +
-        "-p '{\"spec\":{\"values\":{\"image\":{\"repository\":\"'${TILT_IMAGE_0%:*}'\"," +
-        "\"tag\":\"'${TILT_IMAGE_0##*:}'\"}}}}' >&2",
-        "t=$(date +%s)",
-        kubectl + " annotate ocirepository " + release + " --overwrite reconcile.fluxcd.io/requestedAt=$t >&2",
-        kubectl + " annotate helmrelease " + release + " --overwrite reconcile.fluxcd.io/requestedAt=$t >&2",
+        kubectl + " patch " + unit + " --type merge " +
+        "-p '{\"spec\":{\"values\":{\"zapp\":{\"version\":\"'$version'\"," +
+        "\"values\":{\"image\":{\"repository\":\"'${TILT_IMAGE_0%:*}'\"," +
+        "\"tag\":\"'${TILT_IMAGE_0##*:}'\"}}}}}}' >&2",
         "sh " + root + "/tests/cluster/wait-for-release.sh " + namespace + " " + release + " $version >&2",
         kubectl + " get pod -l app.kubernetes.io/instance=" + release + " -o yaml",
     ]),
-    # Back to platform-gitops: the Kustomization reapplies the OCIRepository
-    # and the HelmRelease as committed. Requested without waiting for it (tilt
-    # down would kill the wait).
-    delete_cmd=kubectl + " annotate " + objects + " kustomize.toolkit.fluxcd.io/reconcile- && " +
-               "kubectl -n flux-system annotate kustomization identity-zapp --overwrite " +
+    # Back to platform-gitops: the Kustomization reapplies the HelmRelease
+    # identity as committed, and the chart its release of zapp. Requested
+    # without waiting for it (tilt down would kill the wait).
+    delete_cmd=kubectl + " annotate " + unit + " kustomize.toolkit.fluxcd.io/reconcile- && " +
+               "kubectl -n flux-system annotate kustomization identity --overwrite " +
                "reconcile.fluxcd.io/requestedAt=$(date +%s)",
     deps=[chart],
     image_deps=[image],
