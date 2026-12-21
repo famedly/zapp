@@ -14,9 +14,7 @@ or `data-1`.
 
 ## Run
 
-Needs Docker, kind, kubectl, helm and Tilt, and the platform-gitops checkout
-next to this one (or `PLATFORM_GITOPS_DIR`): the image builds with its
-`local/rust.Dockerfile`.
+Needs Docker, kind, kubectl, helm and Tilt, and rustup and Nix for the image.
 
 ```sh
 # once, in the platform-gitops checkout
@@ -30,7 +28,9 @@ On every change to `src/` or `deploy/chart/`, Tilt:
 1. takes the `OCIRepository` and `HelmRelease` `identity-zapp` out of
    platform-gitops' control, with the Flux annotation
    `kustomize.toolkit.fluxcd.io/reconcile: disabled`;
-1. builds the image from the host's crate cache and loads it into the cluster;
+1. builds the image and loads it into the cluster (`build-image.sh`): the one CI
+   publishes, around a binary cargo compiles on this machine, so a change costs
+   a recompile of what changed and not a build from scratch;
 1. pushes the chart to the local registry;
 1. points the `OCIRepository` and the `HelmRelease` at both, and waits until
    Flux has installed them (`wait-for-release.sh`).
