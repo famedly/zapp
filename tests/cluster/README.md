@@ -16,9 +16,9 @@ or `data-1`.
 
 Needs Docker, kind, kubectl, helm and Tilt, and the platform-gitops checkout
 next to this one (or `PLATFORM_GITOPS_DIR`): the image builds with its
-`local/rust.Dockerfile`. kind must not be older than the one in
-platform-gitops' flake, which built the clusters: an older one cannot load the
-image into their nodes.
+`local/rust.Dockerfile`. kind must not be older than the one in platform-gitops'
+flake, which built the clusters: an older one cannot load the image into their
+nodes.
 
 ```sh
 # once, in the platform-gitops checkout
@@ -29,9 +29,9 @@ tilt up --context kind-data-1 --file tests/cluster/Tiltfile
 
 On every change to `src/` or `deploy/chart/`, Tilt:
 
-1. takes the `HelmRelease` `identity`, the identity chart that renders
-   zapp's release `identity-zapp`, out of platform-gitops' control, with the
-   Flux annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled`;
+1. takes the `HelmRelease` `identity`, the identity chart that renders zapp's
+   release `identity-zapp`, out of platform-gitops' control, with the Flux
+   annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled`;
 1. builds the image from the host's crate cache and loads it into the cluster;
 1. pushes the chart to the local registry;
 1. sets both in the identity chart's values (`zapp.version`,
