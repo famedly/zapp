@@ -136,6 +136,8 @@
               # helm comes with the runner image and logs in as Docker does.
               run = ''
                 chart=deploy/chart/zapp
+                helm lint --strict --values "$chart/ci/lint-values.yaml" "$chart"
+                sh "$chart/ci/test.sh"
                 case "$GITHUB_REF" in
                   refs/tags/v*) version="''${GITHUB_REF_NAME#v}" ;;
                   # g: a short SHA of digits with a leading 0 would be no valid version.
