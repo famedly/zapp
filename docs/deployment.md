@@ -22,18 +22,17 @@ calls, e.g. `https://auth.famedly.dev/zapp/`: set the same in `config.audience`.
 
 | What  | Where                                         | Tags                                                                |
 | ----- | --------------------------------------------- | ------------------------------------------------------------------- |
-| Image | `registry.famedly.net/zapp/zapp`              | `next` (pin it as `next@sha256:…`), `pr-<number>`, `vX.Y.Z`         |
+| Image | `registry.famedly.net/zapp/zapp`              | `next`, `pr-<number>`, `vX.Y.Z`, and the full SHA of each commit    |
 | Chart | `oci://registry.famedly.net/zapp/charts/zapp` | `<version>-<branch>.g<commit>`, e.g. `0.1.0-next.g1a2b3c4`; `X.Y.Z` |
 
 `<commit>` is the first 7 characters of the commit hash. For a release, set the
-version in `Cargo.toml` and `Chart.yaml`, then push the tag `vX.Y.Z`;
-`chart.yml` fails when they differ.
+version in `Cargo.toml` and `Chart.yaml`, then push the tag `vX.Y.Z`; no chart
+is published when they differ.
 
 `.github/workflows/rust-image.yml` builds the image for amd64 and arm64 from the
 flake's package, signs it and attaches an SBOM; it pushes with its own GitHub
-identity. `.github/workflows/chart.yml` lints the chart and publishes it with
-the Harbor project's robot account (variable `REGISTRY_USER`, secret
-`REGISTRY_PASSWORD`).
+identity. Then it publishes the chart, which brings the image built from the
+same commit: leave `image.tag` unset.
 
 ## The chart
 

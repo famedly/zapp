@@ -1,15 +1,6 @@
 name: Chart
 
-# Lints every chart under deploy/chart by the rules of famedly/platform-charts
-# (helm lint --strict, then helm template, both with ci/lint-values.yaml when
-# the chart ships one) and publishes it to this repository's Harbor project,
-# oci://registry.famedly.net/zapp/charts/<chart>:
-#   pull request, next        <Chart.yaml version>-<branch>.g<short sha>
-#   release tag vX.Y.Z        X.Y.Z, which must equal the Chart.yaml and
-#                             Cargo.toml versions
-# Pushing needs the project's robot account: repository
-# variable REGISTRY_USER and secret REGISTRY_PASSWORD. Without them the charts
-# are only linted.
+# The image workflow publishes the chart, after its image (flake.nix).
 
 on:
   push:
@@ -25,8 +16,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  REGISTRY: oci://registry.famedly.net/zapp/charts
-  REGISTRY_USER: ${{ vars.REGISTRY_USER }}
+  CHART: deploy/chart/zapp
 
 jobs:
   chart:
@@ -37,58 +27,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check the release version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Lint and test
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          cargo="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-          status=0
-          for chart in deploy/chart/*/; do
-            version="$(sed -n 's/^version:[[:space:]]*//p' "$chart/Chart.yaml" | head -n 1)"
-            if [ "$version" != "$tag" ]; then
-              echo "::error file=$chart/Chart.yaml::version $version is not the tag's $tag"
-              status=1
-            fi
-          done
-          if [ "$cargo" != "$tag" ]; then
-            echo "::error file=Cargo.toml::version $cargo is not the tag's $tag"
-            status=1
-          fi
-          exit "$status"
-
-      - name: Lint and render
-        run: |
-          for chart in deploy/chart/*/; do
-            values=""
-            if [ -f "$chart/ci/lint-values.yaml" ]; then values="--values $chart/ci/lint-values.yaml"; fi
-            echo "==> $chart"
-            # shellcheck disable=SC2086 # empty or one --values pair
-            helm lint --strict $values "$chart"
-            # shellcheck disable=SC2086
-            helm template test-release $values "$chart" >/dev/null
-          done
-
-      - name: Publish
-        env:
-          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-        run: |
-          if [ -z "$REGISTRY_USER" ]; then
-            echo "::notice::vars.REGISTRY_USER is not set: linted, not pushed"
-            exit 0
-          fi
-          printf '%s' "$REGISTRY_PASSWORD" | helm registry login registry.famedly.net -u "$REGISTRY_USER" --password-stdin
-          out="$(mktemp -d)"
-          for chart in deploy/chart/*/; do
-            name="$(sed -n 's/^name:[[:space:]]*//p' "$chart/Chart.yaml" | head -n 1)"
-            version="$(sed -n 's/^version:[[:space:]]*//p' "$chart/Chart.yaml" | head -n 1)"
-            case "$GITHUB_REF" in
-              # Checked above: the tag is the Chart.yaml version.
-              refs/tags/v*) helm package "$chart" --destination "$out" ;;
-              *)
-                version="$version-$(printf '%s' "$BRANCH" | sed 's/[^A-Za-z0-9-]/-/g').g${GITHUB_SHA::7}"
-                helm package "$chart" --version "$version" --destination "$out" ;;
-            esac
-            helm push "$out/$name-$version.tgz" "$REGISTRY"
-            echo "Pushed \`$REGISTRY/$name:$version\`" >> "$GITHUB_STEP_SUMMARY"
-          done
+          helm lint --strict --values "$CHART/ci/lint-values.yaml" "$CHART"
+          sh "$CHART/ci/test.sh"
