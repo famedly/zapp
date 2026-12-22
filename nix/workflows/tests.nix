@@ -23,6 +23,8 @@ in
       ];
     };
     on.mergeGroup = { };
+    # Leaves the cache a pull request starts from.
+    on.push.branches = [ "next" ];
 
     concurrency = {
       group = "\${{ github.workflow }}-\${{ github.ref }}";
@@ -34,21 +36,30 @@ in
 
       timeoutMinutes = 30;
 
-      steps =
-        steps.checkout
-        ++ steps.installNix
-        ++ [
-          {
-            name = "Run tests";
-            shell = devshell;
-            run = "cargo nextest run --all-targets --all-features";
-          }
-          {
-            name = "Run clippy";
-            shell = devshell;
-            run = "cargo clippy --all-targets -- -D warnings";
-          }
-        ];
+      steps = steps.setup ++ [
+        {
+          # What cargo built from these lockfiles before.
+          uses = "actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae";
+          with_ = {
+            path = ''
+              ~/.cargo/registry
+              ~/.cargo/git
+              target
+            '';
+            key = "tests-\${{ runner.os }}-\${{ runner.arch }}-\${{ hashFiles('Cargo.lock', 'flake.lock') }}";
+          };
+        }
+        {
+          name = "Run tests";
+          shell = devshell;
+          run = "cargo nextest run --all-targets --all-features";
+        }
+        {
+          name = "Run clippy";
+          shell = devshell;
+          run = "cargo clippy --all-targets -- -D warnings";
+        }
+      ];
     };
   };
 }
