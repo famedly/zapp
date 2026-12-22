@@ -26,6 +26,9 @@
 
       systems = famedly-engineering-standards.lib.famedlySystems;
 
+      # The public cache: this repository is public.
+      famedly.standards.ci.binaryCache.name = "famedly-oss";
+
       perSystem =
         {
           config,

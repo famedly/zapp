@@ -7,15 +7,17 @@ jobs:
   build:
     runs-on: ${{ matrix.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     steps:
-      - name: Free up disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/share/swift /usr/local/lib/android \
-          	/opt/ghc /opt/hostedtoolcache
-          df -h /
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3
+      - continue-on-error: true
+        uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71
+        with:
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN_FAMEDLY_OSS }}
+          name: famedly-oss
+          signingKey: ${{ secrets.CACHIX_SIGNING_KEY_FAMEDLY_OSS }}
+          skipPush: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
       - env:
           IMAGE_OUTPUT: rustImages
           IMAGE_PROJECT: .
@@ -28,7 +30,7 @@ jobs:
           	--file .github/build-image.nix)"
 
           "$image" >image-${{ matrix.architecture }}.tar
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           if-no-files-found: error
           name: image-${{ matrix.architecture }}
@@ -113,22 +115,25 @@ jobs:
           	configure-credhelper "$auth"
           	echo "REGISTRY_AUTH_FILE=$auth" >>"$GITHUB_ENV"
           fi
-      - name: Free up disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/share/swift /usr/local/lib/android \
-          	/opt/ghc /opt/hostedtoolcache
-          df -h /
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - continue-on-error: true
+        uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71
+        with:
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN_FAMEDLY_OSS }}
+          name: famedly-oss
+          signingKey: ${{ secrets.CACHIX_SIGNING_KEY_FAMEDLY_OSS }}
+          skipPush: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           merge-multiple: true
           path: images
           pattern: image-*
       - env:
           IMAGE: ${{ github.event_name == 'pull_request' && 'registry.famedly.net/zapp' || 'registry.famedly.net/zapp' }}/zapp
+          SUPPLIER: Famedly GmbH
           TAG: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.ref_name }}
         name: Describe what the images hold
         run: |-
@@ -136,18 +141,43 @@ jobs:
 
           syft scan docker-archive:images/image-amd64.tar \
           	--source-name "$IMAGE" --source-version "$TAG-amd64" \
-          	--output spdx-json=sboms/image-amd64.spdx.json
+          	--source-supplier "$SUPPLIER" \
+          	--output cyclonedx-json=sboms/image-amd64.cdx.json
 
           syft scan docker-archive:images/image-arm64.tar \
           	--source-name "$IMAGE" --source-version "$TAG-arm64" \
-          	--output spdx-json=sboms/image-arm64.spdx.json
+          	--source-supplier "$SUPPLIER" \
+          	--output cyclonedx-json=sboms/image-arm64.cdx.json
 
-          # A compiled bundle no longer names its packages; this does.
+          # A compiled bundle no longer names its packages; this does. Under
+          # a name of its own, because the packages an application was built
+          # from are not another version of the image built from them, and a
+          # reader given one name for both has no way to tell them apart.
           syft scan file:Cargo.lock \
-          	--source-name "$IMAGE" --source-version "$TAG" \
-          	--output spdx-json=sboms/source.spdx.json
-        shell: nix shell --inputs-from . nixpkgs#syft --command bash -e {0}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+          	--source-name "$IMAGE-source" --source-version "$TAG" \
+          	--source-supplier "$SUPPLIER" \
+          	--output cyclonedx-json=sboms/source.cdx.json
+
+          # syft names what it read, and what it read is a lockfile. The
+          # document is about the application built from that lockfile, and
+          # anything sorting documents by kind reads this field to decide.
+          jq '.metadata.component.type = "application"' \
+          	sboms/source.cdx.json >sboms/source.cdx.json.new
+          mv sboms/source.cdx.json.new sboms/source.cdx.json
+
+          # syft guesses a CPE for every package it finds, and NVD entries
+          # match those on vendor and product alone. A guess of
+          # `tokio:tokio` therefore collects an advisory about a different
+          # crate entirely, reported as critical and with no upper version
+          # bound to ever release it again. PURLs carry the ecosystem, so
+          # dropping the guesses loses nothing: grype reports the same
+          # advisories from these documents either way.
+          for sbom in sboms/*.cdx.json; do
+          	jq 'del(.components[]?.cpe)' "$sbom" >"$sbom.new"
+          	mv "$sbom.new" "$sbom"
+          done
+        shell: nix shell --inputs-from . nixpkgs#syft nixpkgs#jq --command bash -e {0}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           if-no-files-found: error
           name: sbom
@@ -160,8 +190,8 @@ jobs:
 
           status=0
 
-          for sbom in sboms/*.spdx.json; do
-          	name="$(basename "$sbom" .spdx.json)"
+          for sbom in sboms/*.cdx.json; do
+          	name="$(basename "$sbom" .cdx.json)"
 
           	# Into a file, so the summary is written even when the report
           	# is what fails this step.
@@ -207,6 +237,46 @@ jobs:
         shell: nix shell --inputs-from . nixpkgs#manifest-tool nixpkgs#skopeo --command bash -e {0}
       - env:
           IMAGE: ${{ github.event_name == 'pull_request' && 'registry.famedly.net/zapp' || 'registry.famedly.net/zapp' }}/zapp
+          TAG: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.ref_name }}
+        name: Name what the documents describe
+        run: |-
+          # Where it was built from, and by which run. Both hold for a
+          # nightly as much as for a release, which a release page
+          # would not.
+          references="$(
+          	jq -cn \
+          		--arg repository "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+          		--arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+          		'[{type: "vcs", url: $repository},
+          		  {type: "build-system", url: $run}]'
+          )"
+
+          identify() {
+          	jq --arg purl "$2" --argjson references "$references" \
+          		'.metadata.component += {purl: $purl, externalReferences: $references}' \
+          		"$1" >"$1.new"
+
+          	mv "$1.new" "$1"
+          }
+
+          # pkg:oci names only the last fragment of the repository. Where
+          # to fetch it from is `repository_url`, which is the whole path
+          # — debian lives at docker.io/library/debian, not docker.io/library.
+          identify sboms/image-amd64.cdx.json \
+          	"pkg:oci/${IMAGE##*/}@$(cat digests/amd64)?repository_url=${IMAGE}&arch=amd64&tag=$TAG"
+
+          # pkg:oci names only the last fragment of the repository. Where
+          # to fetch it from is `repository_url`, which is the whole path
+          # — debian lives at docker.io/library/debian, not docker.io/library.
+          identify sboms/image-arm64.cdx.json \
+          	"pkg:oci/${IMAGE##*/}@$(cat digests/arm64)?repository_url=${IMAGE}&arch=arm64&tag=$TAG"
+
+          # No image of its own to point at: what pins the packages an
+          # application was built from is the commit they were read at.
+          identify sboms/source.cdx.json "pkg:github/$GITHUB_REPOSITORY@$GITHUB_SHA"
+        shell: nix shell --inputs-from . nixpkgs#jq --command bash -e {0}
+      - env:
+          IMAGE: ${{ github.event_name == 'pull_request' && 'registry.famedly.net/zapp' || 'registry.famedly.net/zapp' }}/zapp
         name: Sign the images and attest what they hold
         run: |-
           # Sigstore's services come from its TUF repository, which names
@@ -236,16 +306,16 @@ jobs:
 
           record sign --yes "$IMAGE@$digest"
 
-          record attest --yes --type spdxjson \
-          	--predicate sboms/image-amd64.spdx.json \
+          record attest --yes --type cyclonedx \
+          	--predicate sboms/image-amd64.cdx.json \
           	"$IMAGE@$digest"
 
           digest="$(cat digests/arm64)"
 
           record sign --yes "$IMAGE@$digest"
 
-          record attest --yes --type spdxjson \
-          	--predicate sboms/image-arm64.spdx.json \
+          record attest --yes --type cyclonedx \
+          	--predicate sboms/image-arm64.cdx.json \
           	"$IMAGE@$digest"
 
           # What anyone pulls by tag, and so what a policy checks.
@@ -253,8 +323,8 @@ jobs:
 
           record sign --yes "$IMAGE@$list"
 
-          record attest --yes --type spdxjson \
-          	--predicate sboms/source.spdx.json \
+          record attest --yes --type cyclonedx \
+          	--predicate sboms/source.cdx.json \
           	"$IMAGE@$list"
         shell: nix shell --inputs-from . nixpkgs#cosign --command bash -e {0}
       - env:
