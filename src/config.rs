@@ -8,7 +8,11 @@ use anyhow::Context;
 use serde::Deserialize;
 use url::Url;
 
-use crate::pattern::{pattern_matches, validate_pattern};
+use crate::domain::{
+	gc::GcConfig,
+	grants::Grant,
+	pattern::{pattern_matches, validate_pattern},
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,7 +28,7 @@ pub struct Config {
 	pub gc: Option<GcConfig>,
 	/// Statically configured issuer grants, matched in order.
 	#[serde(default)]
-	pub grants: Vec<GrantConfig>,
+	pub grants: Vec<Grant>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,57 +72,6 @@ impl Default for VerificationConfig {
 	fn default() -> Self {
 		Self { audience: String::new(), timeout_secs: default_timeout_secs() }
 	}
-}
-
-/// Garbage collection thresholds. An account's age is the time since its
-/// newest personal access token or machine key was created (or since the
-/// account was created, if it has none).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GcConfig {
-	/// How often to run a collection pass, e.g. "10m".
-	#[serde(default = "default_gc_interval", with = "humantime_serde")]
-	pub interval: Duration,
-	/// Age after which a service account and its projects are deactivated,
-	/// e.g. "24h". A renewal reactivates them.
-	#[serde(with = "humantime_serde")]
-	pub soft: Duration,
-	/// Age after which a service account's projects and then the account
-	/// itself are deleted, e.g. "36h". Must not be shorter than `soft`.
-	#[serde(with = "humantime_serde")]
-	pub hard: Duration,
-}
-
-/// A statically configured grant: issuers matching `pattern` are entitled to
-/// a service account and project in the given Zitadel organisation.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GrantConfig {
-	/// Issuer pattern, e.g. "https://*.famedly.dev/**"; grammar in [`crate::pattern::pattern_matches`].
-	///
-	/// An "http://" (or "*://") pattern entitles plain-http issuers, whose
-	/// ownership proof can be spoofed on the network; only use it for local
-	/// testing.
-	pub pattern: String,
-	/// ID of the Zitadel organisation in which the service account and
-	/// project for matching issuers are created.
-	pub org_id: String,
-	/// Credential lifetime, e.g. "12h"; falls back to
-	/// `zitadel.default_duration` when unset.
-	#[serde(default, with = "humantime_serde::option")]
-	pub duration: Option<Duration>,
-	/// Roles the service account additionally holds on the whole Zitadel
-	/// instance, e.g. `["IAM_OWNER_VIEWER"]` for a client that must read
-	/// users across all organisations. Empty by default: the account only
-	/// owns its project. Since these reach across every organisation, they
-	/// are only allowed for an exact https issuer with a `subject`, and
-	/// zapp's own service user then needs `IAM_OWNER`.
-	#[serde(default)]
-	pub instance_roles: Vec<String>,
-	/// The only `sub` the issuer's token may carry, e.g.
-	/// "system:serviceaccount:ad:account-discovery". Without it, every
-	/// workload the issuer signs tokens for gets this grant's account.
-	pub subject: Option<String>,
 }
 
 impl Config {
@@ -276,10 +229,6 @@ fn default_account_prefix() -> String {
 
 fn default_duration() -> Duration {
 	Duration::from_secs(24 * 60 * 60)
-}
-
-fn default_gc_interval() -> Duration {
-	Duration::from_secs(10 * 60)
 }
 
 fn default_timeout_secs() -> u64 {

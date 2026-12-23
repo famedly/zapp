@@ -12,6 +12,7 @@ version = "0.1.0"
 
 [dependencies]
 anyhow = "1"
+async-trait = "0.1"
 axum = "0.8.9"
 base64 = "0.22"
 famedly-zitadel-rust-client = "0.16.1"
