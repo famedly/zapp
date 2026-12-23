@@ -43,6 +43,7 @@ keys at its `jwks_uri`:
 | signature          | by one of the issuer's keys, with an asymmetric algorithm        |
 | `aud`              | contains zapp's [audience](configuration.md#audience)            |
 | `exp`              | present and not over                                             |
+| `nbf`              | not in the future, if present                                    |
 | `sub`              | the grant's `subject`, if it has one                             |
 | discovery `issuer` | the token's `iss`                                                |
 | `jwks_uri`         | on the issuer's own origin (scheme, host and port); no redirects |
@@ -111,7 +112,8 @@ Errors are JSON, `{"error": "<code>", "message": "..."}`:
 
 To renew, call the endpoint again. zapp keeps the service account, the project
 and everything in it, and issues a new credential. Earlier ones work until they
-expire.
+expire. Do not rename either: the next renewal deletes a renamed project, and
+answers `name_taken` after an account rename.
 
 ## Provisioning
 
@@ -138,6 +140,10 @@ If the name exists already, zapp looks at the metadata:
 | project         | this account's `creator.*` records it, or no other zapp account's does | `409 name_taken` |
 | human user      | never                                                                  | `409 name_taken` |
 
+Zitadel compares names without letter case, and account names across all
+organisations. A holder in another organisation is never adopted, nor is one
+without metadata whose name differs in letter case.
+
 On `name_taken`, zapp's log says who holds the name. An operator then renames or
 deletes that account or project.
 
@@ -146,11 +152,11 @@ deletes that account or project.
 The credential acts as the service account. The account holds `PROJECT_OWNER` on
 its project, plus the `instance_roles` of its grant. Tested against Zitadel:
 
-| The account can                 | The account cannot                               |
-| ------------------------------- | ------------------------------------------------ |
-| rename itself                   | write its own metadata (that needs `user.write`) |
-| rename or delete its project    |                                                  |
-| drop its own project membership |                                                  |
+| The account can                 | The account cannot                                                                         |
+| ------------------------------- | ------------------------------------------------------------------------------------------ |
+| rename itself                   | write its own metadata (that needs `user.write`; never grant an instance role that has it) |
+| rename or delete its project    |                                                                                            |
+| drop its own project membership |                                                                                            |
 
 So zapp trusts the metadata, never a name or a membership:
 
@@ -161,8 +167,8 @@ So zapp trusts the metadata, never a name or a membership:
 Instance roles reach across every organisation: `IAM_OWNER_VIEWER`, for example,
 reads all users. That is why they need an
 [exact issuer and a subject](configuration.md#grants). Removing them from a
-grant does not take them from an existing account: do that by hand, or let
-garbage collection delete the account.
+grant does not take them from an existing account: do that by hand. Garbage
+collection only deletes accounts that stopped renewing.
 
 ## Garbage collection
 
@@ -173,11 +179,14 @@ in the grants' organisations. Without the section, nothing is collected.
 The age counts from the newest token or key, or from the account's creation if
 it has none:
 
-| Age       | e.g.  | What happens                                                                             |
-| --------- | ----- | ---------------------------------------------------------------------------------------- |
-| `gc.soft` | `24h` | the service account, then its project, is deactivated; the next request brings both back |
-| `gc.hard` | `36h` | the project, then the service account, is deleted                                        |
+| Age       | e.g.  | What happens                                                                                 |
+| --------- | ----- | -------------------------------------------------------------------------------------------- |
+| `gc.soft` | `24h` | the service account, then its project, is deactivated; the next request brings both back     |
+| `gc.hard` | `36h` | the project, then the service account, is deleted, once an earlier pass has deactivated them |
 
 `gc.soft` must be at least the longest credential lifetime, so no account is
-deactivated while its credential is valid. While zapp collects an account,
-requests wait, so a renewal never meets a half-deleted one.
+deactivated while its credential is valid. The first pass runs one `gc.interval`
+after the start, so clients can renew first after a downtime.
+
+While zapp collects an account, its own requests wait. A second instance does
+not, so run only one; a rolling update briefly runs two.

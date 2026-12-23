@@ -35,14 +35,7 @@ jobs:
 name: Run tests
 "on":
   merge_group: {}
-  pull_request:
-    branches:
-      - '**'
-    types:
-      - opened
-      - reopened
-      - synchronize
-      - ready_for_review
+  pull_request: {}
   push:
     branches:
       - next

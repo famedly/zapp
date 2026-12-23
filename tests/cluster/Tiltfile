@@ -19,7 +19,6 @@
 # ends earlier, with Ready=False after Flux's 5m HelmRelease timeout.
 update_settings(k8s_upsert_timeout_secs=600)
 
-allow_k8s_contexts(["kind-control", "kind-data-1"])
 if k8s_context() not in ["kind-control", "kind-data-1"]:
     fail("run against a kind cluster: tilt up --context kind-control (or kind-data-1)")
 
@@ -35,10 +34,9 @@ release = "identity-zapp"
 # the OCIRepository pulls the same artifact as famedly-zot:5050.
 registry = "localhost:5050/zapp/charts"
 
-# Built like platform-gitops' local/images.sh builds it: with its
-# local/rust.Dockerfile, from the host's crate cache, with the commit build.rs
-# would read from git. Tilt loads the image into the kind cluster itself
-# (`kind load`): no push.
+# Built with platform-gitops' local/rust.Dockerfile, from the host's crate
+# cache, with the commit build.rs would read from git. Tilt loads the image into
+# the kind cluster itself (`kind load`): no push.
 platform_gitops = os.getenv("PLATFORM_GITOPS_DIR", root + "/../platform-gitops")
 custom_build(
     image,
@@ -81,5 +79,3 @@ k8s_custom_deploy(
     deps=[chart],
     image_deps=[image],
 )
-
-k8s_resource("zapp", labels=["zapp"])

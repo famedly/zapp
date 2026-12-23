@@ -39,11 +39,12 @@
         {
           # Everything docs/development.md needs. Not the `rust` shell CI uses:
           # on macOS it cannot link (no libiconv).
-          devShells.default = config.devShells.standards;
           devshells.standards.packages = [
             pkgs.cargo-nextest
             pkgs.kubernetes-helm
-          ];
+          ]
+          # macOS links with the host's compiler.
+          ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.stdenv.cc;
 
           famedly.standards = {
             rust.projects."." = {
@@ -59,7 +60,6 @@
                 releaseRegistry = "registry.famedly.net/zapp";
               };
             };
-            nix.projects."." = { };
           };
 
           # This repository's line is `next` (main follows famedly/zapp#1):
@@ -69,27 +69,14 @@
           # Rendered by Helm, not by a formatter.
           treefmt.settings.global.excludes = [ "deploy/chart/*/templates/*" ];
 
-          # Hard-wrap markdown prose at 80 columns, like most major Rust
-          # projects (and matching rustfmt's comment_width). mdformat
-          # runs through the treefmt pre-commit hook, so violations are
-          # fixed automatically.
-          treefmt = {
-            programs.mdformat = {
-              enable = true;
-              settings.wrap = 80;
-              # Tables, which the docs use.
-              plugins = ps: [ ps.mdformat-gfm ];
-            };
+          # Like rustfmt's comment_width.
+          treefmt.settings.formatter.prettier.options = [
+            "--prose-wrap"
+            "always"
+          ];
 
-            # Refer to the binary by name so that the generated
-            # treefmt.toml does not contain nix store paths. The package
-            # is put on PATH through the prek wrapper and the devshell.
-            settings.formatter.mdformat.command = "mdformat";
-          };
-
-          # After the image is signed, so that a published chart never names an
-          # image that does not exist.
-          githubActions.workflows.rust-image.jobs.publish.steps = lib.mkAfter [
+          # Before the image is published: publish needs build.
+          githubActions.workflows.rust-image.jobs.build.steps = lib.mkAfter [
             {
               # Of a release the versions are the tag's.
               name = "Check the release version";
@@ -98,7 +85,7 @@
 
               run = ''
                 tag="''${GITHUB_REF_NAME#v}"
-                cargo="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+                cargo="$(yq -p toml -oy .package.version Cargo.toml)"
                 version="$(yq .version deploy/chart/zapp/Chart.yaml)"
                 status=0
                 if [ "$version" != "$tag" ]; then
@@ -112,6 +99,11 @@
                 exit "$status"
               '';
             }
+          ];
+
+          # After the image is signed, so that a published chart never names an
+          # image that does not exist.
+          githubActions.workflows.rust-image.jobs.publish.steps = lib.mkAfter [
             {
               # What the chart below names as its appVersion.
               name = "Tag the image with its commit";

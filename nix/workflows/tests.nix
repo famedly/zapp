@@ -13,15 +13,7 @@ in
 
     permissions.contents = "read";
 
-    on.pullRequest = {
-      branches = [ "**" ];
-      types = [
-        "opened"
-        "reopened"
-        "synchronize"
-        "ready_for_review"
-      ];
-    };
+    on.pullRequest = { };
     on.mergeGroup = { };
     # Leaves the cache a pull request starts from.
     on.push.branches = [ "next" ];
