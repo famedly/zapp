@@ -3,12 +3,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 mod config;
-mod gc;
-mod pattern;
-mod policy;
-mod server;
-mod verify;
-mod zitadel;
+#[cfg(test)]
+mod tests;
+
+/// The rules: who gets what, and what becomes of it.
+mod domain {
+	pub mod claims;
+	pub mod gc;
+	pub mod grants;
+	pub mod issuance;
+	pub mod pattern;
+	pub mod ports;
+	pub mod provisioning;
+}
+
+/// How zapp talks to the outside.
+mod adapters {
+	pub mod discovery;
+	pub mod http;
+	pub mod zitadel;
+}
 
 use std::sync::Arc;
 
@@ -17,8 +31,13 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing::info;
 
 use crate::{
-	config::Config, policy::StaticResolver, server::AppState, verify::DomainVerifier,
-	zitadel::ZitadelClient,
+	adapters::{
+		discovery::DomainVerifier,
+		http::{self, AppState},
+		zitadel::ZitadelClient,
+	},
+	config::Config,
+	domain::{gc, grants::Grants, issuance::Issuance, provisioning::Provisioner},
 };
 
 #[tokio::main]
@@ -33,7 +52,8 @@ async fn main() -> anyhow::Result<()> {
 	let config_path = std::env::args().nth(1).unwrap_or_else(|| "zapp.toml".to_string());
 	let config = Config::load(&config_path)?;
 
-	let zitadel = Arc::new(ZitadelClient::new(&config.zitadel).await?);
+	let zitadel = ZitadelClient::new(&config.zitadel).await?;
+	let provisioner = Arc::new(Provisioner::new(Box::new(zitadel)));
 
 	if let Some(gc) = config.gc.clone() {
 		let org_ids = config.grants.iter().map(|grant| grant.org_id.clone()).collect();
@@ -43,24 +63,30 @@ async fn main() -> anyhow::Result<()> {
 			humantime::format_duration(gc.soft),
 			humantime::format_duration(gc.hard)
 		);
-		tokio::spawn(gc::run(gc, org_ids, zitadel.clone()));
+		tokio::spawn(gc::run(gc, org_ids, provisioner.clone()));
 	}
 
 	let state = Arc::new(AppState {
-		verifier: DomainVerifier::new(&config.verification)?,
-		resolver: StaticResolver::new(config.grants, config.zitadel.default_duration),
-		zitadel,
-		account_prefix_https: config.zitadel.account_prefix_https.clone(),
-		account_prefix_http: config.zitadel.account_prefix_http.clone(),
+		issuance: Issuance {
+			grants: Grants {
+				grants: config.grants,
+				default_duration: config.zitadel.default_duration,
+				account_prefix_https: config.zitadel.account_prefix_https,
+				account_prefix_http: config.zitadel.account_prefix_http,
+			},
+			verifier: Box::new(DomainVerifier::new(&config.verification)?),
+			provisioner,
+		},
+		zitadel_url: config.zitadel.url,
 	});
 
 	let listener = tokio::net::TcpListener::bind(&config.listen)
 		.await
 		.with_context(|| format!("binding to {}", config.listen))?;
-	info!("{} listening on {}", server::SERVER_ID, config.listen);
+	info!("{} listening on {}", http::SERVER_ID, config.listen);
 	// As PID 1, zapp would otherwise ignore SIGTERM until the SIGKILL.
 	let mut sigterm = signal(SignalKind::terminate()).context("handling SIGTERM")?;
-	axum::serve(listener, server::router(state))
+	axum::serve(listener, http::router(state))
 		.with_graceful_shutdown(async move {
 			sigterm.recv().await;
 		})

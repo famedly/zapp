@@ -37,6 +37,14 @@ famedly/engineering-standards (`nix run .#filegen-activate`).
 - **Production patterns are `https://`.** `http://` and `*://` exist for local
   tests.
 
+## Structure
+
+- `src/domain` does not import `src/adapters` or `src/config.rs`; what it needs
+  from outside is a trait in `src/domain/ports.rs`.
+- Who gets what is decided in `src/domain`; adapters only translate.
+- Tests that need domain and adapters together are in `src/tests`, against a
+  stubbed Zitadel.
+
 ## Writing
 
 - Comments explain the why in one line.
