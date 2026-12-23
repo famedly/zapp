@@ -6,10 +6,10 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 # Deployment
 
-zapp runs once next to each Zitadel. The `identity` unit of
-[platform-charts](https://github.com/famedly/platform-charts) installs this
-chart as `identity-zapp`. platform-gitops sets its values under `zapp.values` in
-`apps/identity`, for local kind and cloud clusters alike.
+zapp runs once next to each Zitadel.
+[platform-gitops](https://github.com/famedly/platform-gitops) installs this
+chart as `identity-zapp` and sets its values in `apps/identity`, for local kind
+and cloud clusters alike.
 
 Account Discovery reaches a data cluster's zapp at its service account issuer's
 host under `/zapp/`: set that host in `httpRoute.host`. The
