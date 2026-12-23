@@ -6,9 +6,8 @@ apiVersion: v2
 name: zapp
 description: >-
   zapp next to a Zitadel: clients that prove a granted service account issuer
-  get a service account and project in Zitadel and a short-lived credential
-  for it. Installed once per Zitadel; see docs/deployment.md for who installs
-  it where.
+  get a service account and project in Zitadel and a short-lived credential for
+  it. Installed once per Zitadel.
 type: application
 version: 0.1.0
 home: https://github.com/famedly/zapp
@@ -20,5 +19,3 @@ keywords:
 maintainers:
   - name: Famedly GmbH
     email: info@famedly.com
-annotations:
-  registry.famedly.net: zapp/charts
