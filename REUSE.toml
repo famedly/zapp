@@ -11,9 +11,6 @@ SPDX-License-Identifier = "AGPL-3.0-or-later"
 path = [
   "Cargo.lock",
   "flake.lock",
-  ".gitignore",
-  ".github/workflows/chart.yml",
   # Exported from docs/diagrams/gen.py.
   "docs/images/*.png",
 ]
-precedence = "aggregate"

@@ -15,6 +15,8 @@ or `data-1`.
 ## Run
 
 Needs Docker, kind, kubectl, helm and Tilt, and rustup and Nix for the image.
+kind must not be older than the one in platform-gitops' flake, which built the
+clusters: an older one cannot load the image into their nodes.
 
 ```sh
 # once, in the platform-gitops checkout
@@ -25,21 +27,24 @@ tilt up --context kind-data-1 --file tests/cluster/Tiltfile
 
 On every change to `src/` or `deploy/chart/`, Tilt:
 
-1. takes the `OCIRepository` and `HelmRelease` `identity-zapp` out of
-   platform-gitops' control, with the Flux annotation
-   `kustomize.toolkit.fluxcd.io/reconcile: disabled`;
+1. takes the `HelmRelease` `identity`, the identity chart that renders zapp's
+   release `identity-zapp`, out of platform-gitops' control, with the Flux
+   annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled`;
 1. builds the image and loads it into the cluster (`build-image.sh`): the one CI
    publishes, around a binary cargo compiles on this machine, so a change costs
    a recompile of what changed and not a build from scratch;
 1. pushes the chart to the local registry;
-1. points the `OCIRepository` and the `HelmRelease` at both, and waits until
-   Flux has installed them (`wait-for-release.sh`).
+1. sets both in the identity chart's values (`zapp.version`,
+   `zapp.values.image`), and waits until Flux has installed them
+   (`wait-for-release.sh`).
 
 Flux installs it with platform-gitops' values, so the test covers the binary,
 the chart and its configuration together.
 
-`tilt down` hands both objects back to platform-gitops, which restores its chart
-and image.
+`tilt down --context kind-data-1 --file tests/cluster/Tiltfile`, with the
+context of `tilt up`, hands the `HelmRelease` back to platform-gitops, which
+restores its chart and image. While Tilt runs, platform-gitops changes nothing
+else in the identity chart's values either.
 
 ## End to end
 

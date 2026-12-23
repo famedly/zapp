@@ -6,7 +6,6 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 {{- $c := .Values.config }}
 {{- $z := .Values.zitadel }}
 {{- $t := .Values.trust.configMap }}
-{{- $url := required "zitadel.url is required: Zitadel's public URL" $z.url | trimSuffix "/" }}
 # zapp.toml; the init container replaces __ORG_ID__ with the organisation's ID.
 apiVersion: v1
 kind: ConfigMap
@@ -20,14 +19,12 @@ data:
     listen = "[::]:8080"
 
     [zitadel]
-    url = {{ $url | toJson }}
+    url = {{ required "zitadel.url is required: Zitadel's public URL" $z.url | toJson }}
     key_file = "/var/run/secrets/zitadel/key.json"
-    account_prefix_https = {{ $c.accountPrefix | toJson }}
     default_duration = {{ $c.defaultDuration | toJson }}
 
     [verification]
     audience = {{ required "config.audience is required: a value unique to this zapp instance, e.g. its public URL" $c.audience | toJson }}
-    timeout_secs = {{ int $c.timeoutSecs }}
     {{- with $c.gc }}
 
     [gc]
@@ -38,23 +35,16 @@ data:
     hard = {{ required "config.gc.hard is required when config.gc is set" .hard | toJson }}
     {{- end }}
     {{- range .Values.grants }}
-    {{- range $key, $_ := . }}
-    {{- if not (has $key (list "pattern" "duration" "instance_roles" "subject")) }}
-    {{- fail (printf "grants[] has unknown key %q: allowed are pattern, duration, instance_roles, subject" $key) }}
-    {{- end }}
-    {{- end }}
 
     [[grants]]
     pattern = {{ required "grants[].pattern is required" .pattern | toJson }}
     org_id = "__ORG_ID__"
-    {{- with .duration }}
-    duration = {{ . | toJson }}
+    {{- /* Empty values too: zapp refuses them, while a missing subject lets everyone in. */}}
+    {{- range $key, $value := omit . "pattern" }}
+    {{- if not (has $key (list "duration" "instance_roles" "subject")) }}
+    {{- fail (printf "grants[] has unknown key %q: allowed are pattern, duration, instance_roles, subject" $key) }}
     {{- end }}
-    {{- with .instance_roles }}
-    instance_roles = {{ . | toJson }}
-    {{- end }}
-    {{- with .subject }}
-    subject = {{ . | toJson }}
+    {{ $key }} = {{ $value | toJson }}
     {{- end }}
     {{- end }}
 ---
@@ -75,7 +65,7 @@ spec:
       labels:
         {{- include "zapp.selectorLabels" . | nindent 8 }}
       annotations:
-        checksum/config: {{ toJson (list $c .Values.grants $url) | sha256sum | trunc 16 | quote }}
+        checksum/config: {{ toJson (list $c .Values.grants $z.url) | sha256sum | trunc 16 | quote }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -114,8 +104,7 @@ spec:
               mountPath: /etc/zapp/config
       containers:
         - name: zapp
-          image: {{ printf "%s:%s" .Values.image.repository (required "image.tag is required: the zapp image tag" .Values.image.tag) | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ printf "%s:%s" .Values.image.repository (include "zapp.tag" .) | quote }}
           # Appended to the image's entrypoint, the binary.
           args: ["/etc/zapp/config/zapp.toml"]
           {{- if $t.name }}

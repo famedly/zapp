@@ -8,7 +8,7 @@
 # HelmRelease timeout bounds a rollout, Tilt's upsert timeout bounds the rest.
 # Ready alone is not enough right after a change: it still describes the
 # previous revision until helm-controller has attempted the new generation
-# (status.lastAttemptedGeneration; Flux leaves observedGeneration at -1).
+# (status.lastAttemptedGeneration).
 #
 # Usage: wait-for-release.sh <namespace> <helmrelease> <chart version>
 
@@ -19,7 +19,7 @@ dir="$(mktemp -d)"
 mkfifo "$dir/events"
 kubectl -n "$ns" get helmrelease "$name" --watch -o jsonpath='{.metadata.generation}|{.status.lastAttemptedGeneration}|{.status.lastAttemptedRevision}|{.status.conditions[?(@.type=="Ready")].status}{"\n"}' >"$dir/events" &
 watch=$!
-trap 'kill "$watch" 2>/dev/null; rm -rf "$dir"' EXIT
+trap 'kill "$watch" 2>/dev/null || :; rm -rf "$dir"' EXIT
 
 while IFS='|' read -r generation observed revision ready; do
 	if [ "$generation" = "$observed" ] && [ "${revision%%+*}" = "$version" ]; then

@@ -10,13 +10,13 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 ## Checks
 
-| Check                                                                                         | CI                           |
-| --------------------------------------------------------------------------------------------- | ---------------------------- |
-| `cargo nextest run --all-targets --all-features`                                              | `tests.yml`                  |
-| `cargo clippy --all-targets -- -D warnings`                                                   | `tests.yml`                  |
-| `prek run --all-files --stage pre-push`: formatting, REUSE, generated files                   | `check-pre-commit-hooks.yml` |
-| `helm lint --strict --values deploy/chart/zapp/ci/lint-values.yaml deploy/chart/zapp`         | `chart.yml`                  |
-| `helm template test-release --values deploy/chart/zapp/ci/lint-values.yaml deploy/chart/zapp` | `chart.yml`                  |
+| Check                                                                                 | CI                           |
+| ------------------------------------------------------------------------------------- | ---------------------------- |
+| `cargo nextest run --all-targets --all-features`                                      | `tests.yml`                  |
+| `cargo clippy --all-targets -- -D warnings`                                           | `tests.yml`                  |
+| `prek run --all-files --stage pre-push`: formatting, REUSE, generated files           | `check-pre-commit-hooks.yml` |
+| `helm lint --strict --values deploy/chart/zapp/ci/lint-values.yaml deploy/chart/zapp` | `chart.yml`                  |
+| `sh deploy/chart/zapp/ci/test.sh`                                                     | `chart.yml`                  |
 
 The image build runs no tests.
 

@@ -4,8 +4,9 @@
 
 use std::time::Duration;
 
+use anyhow::Context as _;
 use jsonwebtoken::{AlgorithmFamily, DecodingKey, Validation, jwk::JwkSet};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
 	config::VerificationConfig,
@@ -105,9 +106,12 @@ pub struct DomainVerifier {
 
 #[derive(Deserialize)]
 struct DiscoveryMetadata {
-	issuer: Option<String>,
-	jwks_uri: Option<String>,
+	issuer: String,
+	jwks_uri: String,
 }
+
+/// Far above any real discovery document or key set, far below zapp's memory.
+const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 
 impl DomainVerifier {
 	pub fn new(config: &VerificationConfig) -> anyhow::Result<Self> {
@@ -128,70 +132,57 @@ impl DomainVerifier {
 			});
 		}
 
-		let discovery =
-			|reason: String| VerifyError::Discovery { domain: issuer.domain.clone(), reason };
-		let metadata = self.fetch_discovery(issuer).await.map_err(|e| discovery(e.to_string()))?;
-		let jwks_uri =
-			metadata.jwks_uri.ok_or_else(|| discovery("metadata has no jwks_uri".to_string()))?;
-		self.verify_jwks(issuer, metadata.issuer.as_deref(), &jwks_uri, token).await
-	}
+		let discovery = |e: anyhow::Error| VerifyError::Discovery {
+			domain: issuer.domain.clone(),
+			reason: format!("{e:#}"),
+		};
+		let metadata: DiscoveryMetadata =
+			self.get_json(&issuer.discovery_url()).await.map_err(discovery)?;
 
-	async fn fetch_discovery(&self, issuer: &TokenClaims) -> reqwest::Result<DiscoveryMetadata> {
-		let url = issuer.discovery_url();
-		let response = self.http.get(&url).send().await?.error_for_status()?;
-		response.json().await
-	}
-
-	async fn verify_jwks(
-		&self,
-		issuer: &TokenClaims,
-		metadata_issuer: Option<&str>,
-		jwks_uri: &str,
-		token: &str,
-	) -> Result<(), VerifyError> {
 		// The discovery document must name the issuer we asked for; this
 		// binds the key set to the token's iss claim.
-		let found = metadata_issuer.unwrap_or_default();
-		let matches_raw = found.trim_end_matches('/') == issuer.raw.trim_end_matches('/');
-		// The discovery document may also name the normalized form of the
-		// token's iss (e.g. without an explicitly spelled-out default port).
-		let matches_normalized = found.trim_end_matches('/') == issuer.issuer_url();
-		if !matches_raw && !matches_normalized {
+		let found = metadata.issuer.trim_end_matches('/');
+		// It may also name the normalized form of the token's iss (e.g.
+		// without an explicitly spelled-out default port).
+		if found != issuer.raw.trim_end_matches('/') && found != issuer.issuer_url() {
 			return Err(VerifyError::IssuerMismatch {
 				expected: issuer.raw.clone(),
-				found: found.to_string(),
+				found: metadata.issuer,
 			});
 		}
 
 		// Off-origin key servers can change hands apart from the domain.
-		let jwks_url: reqwest::Url =
-			jwks_uri.parse().map_err(|_| VerifyError::UntrustedJwksUri(jwks_uri.to_string()))?;
-		if jwks_url.scheme() != issuer.scheme
-			|| jwks_url.host_str() != Some(issuer.domain.as_str())
-			|| jwks_url.port() != issuer.port
-		{
-			return Err(VerifyError::UntrustedJwksUri(jwks_uri.to_string()));
+		let on_origin = metadata.jwks_uri.parse().is_ok_and(|url: reqwest::Url| {
+			url.scheme() == issuer.scheme
+				&& url.host_str() == Some(issuer.domain.as_str())
+				&& url.port() == issuer.port
+		});
+		if !on_origin {
+			return Err(VerifyError::UntrustedJwksUri(metadata.jwks_uri));
 		}
-
-		let discovery =
-			|reason: String| VerifyError::Discovery { domain: issuer.domain.clone(), reason };
-		let response = self
-			.http
-			.get(jwks_url)
-			.send()
-			.await
-			.map_err(|e| discovery(format!("fetching JWKS: {e}")))?
-			.error_for_status()
-			.map_err(|e| discovery(format!("JWKS fetch returned {e}")))?;
-		let jwks: JwkSet =
-			response.json().await.map_err(|e| discovery(format!("invalid JWKS document: {e}")))?;
+		let jwks: JwkSet = self.get_json(&metadata.jwks_uri).await.map_err(discovery)?;
 
 		validate_with_jwks(&jwks, token, &self.audience, &issuer.raw)
 	}
+
+	/// Fetches a JSON document. Its size is limited: whoever runs an entitled
+	/// host decides what it answers.
+	async fn get_json<T: DeserializeOwned>(&self, url: &str) -> anyhow::Result<T> {
+		let mut response = self.http.get(url).send().await?.error_for_status()?;
+		let mut body = Vec::new();
+		while let Some(chunk) = response.chunk().await? {
+			body.extend_from_slice(&chunk);
+			anyhow::ensure!(
+				body.len() <= MAX_DOCUMENT_BYTES,
+				"{url} answered more than {MAX_DOCUMENT_BYTES} bytes"
+			);
+		}
+		serde_json::from_slice(&body).with_context(|| format!("parsing the answer of {url}"))
+	}
 }
 
-/// Validates signature, expiry, audience and issuer of a token against a
-/// JWK set. Pure so it can be tested without network access.
+/// Validates signature, validity period, audience and issuer of a token against
+/// a JWK set. Pure so it can be tested without network access.
 fn validate_with_jwks(
 	jwks: &JwkSet,
 	token: &str,
@@ -222,16 +213,15 @@ fn validate_with_jwks(
 	validation.set_audience(&[audience]);
 	validation.set_issuer(&[issuer]);
 	validation.set_required_spec_claims(&["exp", "aud", "iss"]);
+	validation.validate_nbf = true;
 
 	jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
 		.map_err(|e| VerifyError::Jwt(e.to_string()))?;
 	Ok(())
 }
 
-/// Extracts issuer, audiences and subject from an (unverified) JWT
-/// payload. The issuer is only used to decide *which* domain to ask for
-/// verification; trust is established by the JWKS check against that
-/// domain.
+/// Extracts issuer, audiences and subject from an (unverified) JWT payload.
+/// Nothing here is trusted until [`DomainVerifier::verify`] succeeds.
 pub fn parse_claims(token: &str) -> Result<TokenClaims, VerifyError> {
 	#[derive(Deserialize)]
 	struct RawClaims {
@@ -248,9 +238,6 @@ pub fn parse_claims(token: &str) -> Result<TokenClaims, VerifyError> {
 		Many(Vec<String>),
 	}
 
-	// Decode without verifying: the claims only determine *which* domain
-	// to ask for verification. All checks (signature, exp, aud) happen
-	// afterwards against that domain.
 	let raw = jsonwebtoken::dangerous::insecure_decode::<RawClaims>(token)
 		.map_err(|e| VerifyError::MalformedToken(e.to_string()))?
 		.claims;
@@ -304,7 +291,7 @@ pub fn parse_claims(token: &str) -> Result<TokenClaims, VerifyError> {
 #[cfg(test)]
 pub(crate) mod tests {
 	use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
-	use axum::{Json, Router, routing::get};
+	use axum::{Json, Router, response::Redirect, routing::get};
 	use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 	use jsonwebtoken::{Algorithm, EncodingKey, Header};
 	use serde_json::{Value, json};
@@ -549,10 +536,7 @@ pub(crate) mod tests {
 
 	#[test]
 	fn jwks_rejects_unknown_kid() {
-		let (key, mut jwks) = test_keypair();
-		// A second key in the set forces kid-based selection.
-		let (_, other) = test_keypair();
-		jwks.keys.extend(other.keys);
+		let (key, jwks) = test_keypair();
 		let token =
 			sign(&key, "unknown", json!({"iss": ISSUER, "aud": [AUDIENCE], "exp": now() + 300}));
 		assert!(matches!(
@@ -562,14 +546,48 @@ pub(crate) mod tests {
 	}
 
 	#[test]
+	fn jwks_without_kid_needs_a_single_key() {
+		let (key, mut jwks) = test_keypair();
+		let claims = json!({"iss": ISSUER, "aud": [AUDIENCE], "exp": now() + 300});
+		let token = jsonwebtoken::encode(&Header::new(Algorithm::ES256), &claims, &key).unwrap();
+		validate_with_jwks(&jwks, &token, AUDIENCE, ISSUER).expect("the only key");
+
+		jwks.keys.extend(test_keypair().1.keys);
+		assert!(matches!(
+			validate_with_jwks(&jwks, &token, AUDIENCE, ISSUER),
+			Err(VerifyError::NoMatchingKey)
+		));
+	}
+
+	#[test]
+	fn jwks_rejects_missing_expiry_and_future_tokens() {
+		let (key, jwks) = test_keypair();
+		for claims in [
+			json!({"iss": ISSUER, "aud": [AUDIENCE]}),
+			json!({"iss": ISSUER, "aud": [AUDIENCE], "nbf": now() + 300, "exp": now() + 600}),
+		] {
+			let token = sign(&key, "test", claims);
+			assert!(matches!(
+				validate_with_jwks(&jwks, &token, AUDIENCE, ISSUER),
+				Err(VerifyError::Jwt(_))
+			));
+		}
+	}
+
+	#[test]
 	fn jwks_rejects_symmetric_algorithm() {
-		let (_, jwks) = test_keypair();
+		// Published in the JWKS, so anyone could sign with it.
+		let secret = b"guessable";
+		let jwks: JwkSet = serde_json::from_value(json!({
+			"keys": [{"kty": "oct", "kid": "test", "k": URL_SAFE_NO_PAD.encode(secret)}]
+		}))
+		.unwrap();
 		let mut header = Header::new(Algorithm::HS256);
 		header.kid = Some("test".to_string());
 		let token = jsonwebtoken::encode(
 			&header,
 			&json!({"iss": ISSUER, "aud": [AUDIENCE], "exp": now() + 300}),
-			&EncodingKey::from_secret(b"guessable").unwrap(),
+			&EncodingKey::from_secret(secret).unwrap(),
 		)
 		.unwrap();
 		assert!(matches!(
@@ -578,8 +596,9 @@ pub(crate) mod tests {
 		));
 	}
 
-	/// Serves `jwks` at "/jwks" and the discovery document `discovery`
-	/// makes from the issuer URL; returns that URL.
+	/// Serves `jwks` at "/jwks", a redirect to it at
+	/// "/moved", an oversized document at "/endless", and the discovery
+	/// document `discovery` makes from the issuer URL; returns that URL.
 	pub(crate) async fn serve_issuer(
 		jwks: &JwkSet,
 		discovery: impl FnOnce(&str) -> Value,
@@ -589,7 +608,9 @@ pub(crate) mod tests {
 		let (discovery, jwks) = (discovery(&issuer), serde_json::to_value(jwks).unwrap());
 		let router = Router::new()
 			.route("/.well-known/openid-configuration", get(move || async move { Json(discovery) }))
-			.route("/jwks", get(move || async move { Json(jwks) }));
+			.route("/jwks", get(move || async move { Json(jwks) }))
+			.route("/moved", get(|| async { Redirect::temporary("/jwks") }))
+			.route("/endless", get(|| async { " ".repeat(MAX_DOCUMENT_BYTES + 1) }));
 		tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 		issuer
 	}
@@ -643,6 +664,20 @@ pub(crate) mod tests {
 		));
 
 		let no_jwks = serve_issuer(&jwks, |issuer| json!({"issuer": issuer})).await;
-		assert!(matches!(verify(no_jwks, AUDIENCE).await, Err(VerifyError::Discovery { .. })));
+		let moved = |issuer: &str| json!({"issuer": issuer, "jwks_uri": format!("{issuer}/moved")});
+		let endless =
+			|issuer: &str| json!({"issuer": issuer, "jwks_uri": format!("{issuer}/endless")});
+		for (issuer, expected) in [
+			(no_jwks, "missing field `jwks_uri`"),
+			(serve_issuer(&jwks, moved).await, "/moved"),
+			(serve_issuer(&jwks, endless).await, "more than"),
+			// The cause, not only that sending failed.
+			("http://127.0.0.1:1".to_string(), "refused"),
+		] {
+			let Err(VerifyError::Discovery { reason, .. }) = verify(issuer, AUDIENCE).await else {
+				panic!("expected a discovery error: {expected}");
+			};
+			assert!(reason.contains(expected), "{reason}");
+		}
 	}
 }

@@ -2,11 +2,13 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Draws zapp and its neighbours, light and dark,
-in the Famedly look of the diagram-design skill.
+in the Famedly look of the diagram-design skill
+(https://github.com/cathrynlavery/diagram-design).
 
 `python3 docs/diagrams/gen.py [dir]` writes system-overview.html and
 system-overview-dark.html. Export each at 2x with the skill's
-`scripts/export_png.py <html> docs/images/<name>.png 2`.
+`scripts/export_png.py <html> docs/images/<name>.png 2`, which needs Playwright
+with Chromium.
 """
 import sys
 import tempfile
@@ -24,23 +26,21 @@ SKINS = {
 
 SANS = "'IBM Plex Sans', system-ui, sans-serif"
 MONO = "'IBM Plex Mono', ui-monospace, monospace"
-SERIF = "'IBM Plex Serif', serif"
 
 
-def node(s, x, y, w, h, name, sub=None, kind="backend"):
+def node(s, x, y, w, h, name, sub, kind):
     fill, stroke = {
         "backend": (s["backend"], s["ink"]),
         "focal": (s["tint"], s["accent"]),
     }[kind]
     cx = x + w // 2
-    name_y = y + h // 2 + (-4 if sub else 4)
+    name_y = y + h // 2 - 4
     out = [
         f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" fill="{s["paper"]}"/>',
         f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" fill="{fill}" stroke="{stroke}" stroke-width="1"/>',
         f'<text x="{cx}" y="{name_y}" fill="{s["ink"]}" font-size="12" font-weight="600" font-family="{SANS}" text-anchor="middle">{name}</text>',
+        f'<text x="{cx}" y="{name_y + 16}" fill="{s["soft"]}" font-size="10" font-family="{SANS}" text-anchor="middle">{sub}</text>',
     ]
-    if sub:
-        out.append(f'<text x="{cx}" y="{name_y + 16}" fill="{s["soft"]}" font-size="10" font-family="{SANS}" text-anchor="middle">{sub}</text>')
     return "\n        ".join(out)
 
 
@@ -54,70 +54,12 @@ def path(s, d):
     return f'<path d="{d}" fill="none" stroke="{s["muted"]}" stroke-width="1.2" marker-end="url(#arrow)"/>'
 
 
-def page(s, slug, w, h, eyebrow, h1, title, desc, body):
+def page(s, body):
     return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>{h1}</title>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Serif:ital@0;1&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <style>
-    *, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
-    :root {{
-      --color-paper:   {s['paper']};
-      --color-ink:     {s['ink']};
-      --color-muted:   {s['muted']};
-      --color-accent:  {s['accent']};
-      --font-sans:     {SANS};
-      --font-serif:    {SERIF};
-      --font-mono:     {MONO};
-    }}
-    body {{
-      font-family: var(--font-sans);
-      background: var(--color-paper);
-      color: var(--color-ink);
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 3rem 2rem;
-    }}
-    .frame {{ max-width: {w + 40}px; width: 100%; min-width: 0; }}
-    .diagram-container {{ width: 100%; overflow-x: auto; }}
-    .eyebrow {{
-      font-family: var(--font-mono);
-      font-size: 0.66rem;
-      font-weight: 500;
-      letter-spacing: 0.18em;
-      text-transform: uppercase;
-      color: var(--color-muted);
-      margin-bottom: 0.5rem;
-    }}
-    h1 {{
-      font-family: var(--font-serif);
-      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
-      font-weight: 400;
-      letter-spacing: -0.02em;
-      line-height: 1.15;
-      color: var(--color-ink);
-      margin-bottom: 1.5rem;
-    }}
-    svg {{ width: 100%; min-width: {w}px; display: block; }}
-    @media print {{
-      .diagram-container {{ overflow-x: visible; }}
-      svg {{ min-width: 0; }}
-    }}
-  </style>
-</head>
-<body>
-  <div class="frame">
-    <p class="eyebrow">{eyebrow}</p>
-    <h1>{h1}</h1>
-    <div class="diagram-container">
-      <svg viewBox="0 0 {w} {h}" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="{slug}-title {slug}-desc">
-        <title id="{slug}-title">{title}</title>
-        <desc id="{slug}-desc">{desc}</desc>
+<meta charset="UTF-8">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600&family=IBM+Plex+Mono&display=swap" rel="stylesheet">
+<style>body {{ margin: 0; }} svg {{ display: block; }}</style>
+<svg viewBox="0 0 {WIDTH} {HEIGHT}" xmlns="http://www.w3.org/2000/svg">
         <defs>
           <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="{s['muted']}"/></marker>
         </defs>
@@ -125,19 +67,10 @@ def page(s, slug, w, h, eyebrow, h1, title, desc, body):
         <rect width="100%" height="100%" fill="{s['paper']}"/>
 
         {body}
-      </svg>
-    </div>
-  </div>
-</body>
-</html>
+</svg>
 """
 
 
-H1 = 'zapp'
-TITLE = 'zapp and its neighbours'
-DESC = (
-    'A client presents a token of its own issuer to zapp. zapp verifies the token at that issuer and creates a project and a service account in Zitadel. The client gets a credential for it and uses Zitadel itself.'
-)
 WIDTH, HEIGHT = 960, 280
 # (x, y, width, height, name, subtitle, "focal" for this repository's own service)
 NODES = [(56, 56, 200, 56, 'Client', 'e.g. Account Discovery', 'backend'),
@@ -164,7 +97,6 @@ def diagram(s):
 
 
 for suffix, skin in SKINS.items():
-    slug = f"system-overview{suffix}"
-    target = OUT / f"{slug}.html"
-    target.write_text(page(skin, slug, WIDTH, HEIGHT, "Architecture · Famedly platform", H1, TITLE, DESC, diagram(skin)))
+    target = OUT / f"system-overview{suffix}.html"
+    target.write_text(page(skin, diagram(skin)))
     print(target)

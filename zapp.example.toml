@@ -2,8 +2,6 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# zapp config
-
 # Address to listen on.
 listen = "[::1]:8080"
 
@@ -45,7 +43,7 @@ hard = "36h"
 pattern = "https://trusted.example.com/k8s"
 # Zitadel organisation the service account and project are created in.
 org_id = "123456789012345678"
-# Optional per-grant token lifetime.
+# Optional credential lifetime for this grant.
 duration = "12h"
 
 # A client that needs more than its own project, e.g. reading users across

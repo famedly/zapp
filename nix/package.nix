@@ -21,8 +21,8 @@
 
         cargoLock.lockFile = ../Cargo.lock;
 
-        # aws-lc-sys (rustls' crypto) builds from its own sources, not a
-        # system library.
+        # nixpkgs' cargoSetupHook exports 1, which demands a system aws-lc.
+        # Reset here, not in env, which the hook would overwrite.
         preBuild = ''
           export AWS_LC_SYS_USE_SYSTEM=0
         '';

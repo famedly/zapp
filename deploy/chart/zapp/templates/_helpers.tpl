@@ -3,11 +3,16 @@
 SPDX-License-Identifier: AGPL-3.0-or-later
 */}}
 
+{{/* Publishing sets appVersion to the tag of the image of the same commit. */}}
+{{- define "zapp.tag" -}}
+{{- required "image.tag is required: only a published chart names its image" (.Values.image.tag | default .Chart.AppVersion) }}
+{{- end }}
+
 {{- define "zapp.labels" -}}
-helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimAll "-_." }}
 {{ include "zapp.selectorLabels" . }}
 {{- /* The tag without a digest (tag@sha256:...), which is no valid label value. */}}
-app.kubernetes.io/version: {{ regexReplaceAll "@.*$" .Values.image.tag "" | trunc 63 | trimSuffix "-" | trimSuffix "." | quote }}
+app.kubernetes.io/version: {{ regexReplaceAll "@.*$" (include "zapp.tag" .) "" | trunc 63 | trimAll "-_." | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 
