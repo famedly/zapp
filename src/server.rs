@@ -21,21 +21,10 @@ use crate::{
 	zitadel::{Credential, CredentialType, NameTaken, ZitadelClient},
 };
 
-/// Where this server's source lives, as served to clients.
-///
-/// The commit hash makes the pointer exact, satisfying the AGPL source offer
-/// for binaries handed out to the network: the build (`build.rs` locally, the
-/// flake in releases) pins it to the tree the binary was built from.
-pub const SOURCE_OFFER: &str = concat!(
-	"source available at ",
-	env!("CARGO_PKG_REPOSITORY"),
-	"/commit/",
-	env!("GIT_COMMIT_HASH"),
-);
-
-/// The `Server` header sent with every response, including errors, so that
-/// even unauthenticated clients get pointed at the source.
-const SERVER_ID: &str = concat!(
+/// Sent as the `Server` header with every response, including errors, so that
+/// even unauthenticated clients get the AGPL source offer: the commit hash
+/// (`build.rs`, or the flake in releases) names the exact tree.
+pub const SERVER_ID: &str = concat!(
 	"zapp/",
 	env!("CARGO_PKG_VERSION"),
 	" (source available at ",
@@ -68,7 +57,7 @@ impl AppState {
 
 pub fn router(state: Arc<AppState>) -> Router {
 	Router::new()
-		.route("/", get(|| async { SOURCE_OFFER }))
+		.route("/", get(|| async { SERVER_ID }))
 		.route("/healthz", get(|| async { "ok" }))
 		.route("/v1/credentials", post(issue_credentials))
 		.layer(middleware::from_fn(source_offer_header))
@@ -122,8 +111,8 @@ enum ApiError {
 	Verify(VerifyError),
 	NotEntitled(String),
 	WrongSubject(String),
-	NameTaken(NameTaken),
-	Zitadel(anyhow::Error),
+	NameTaken,
+	Zitadel,
 }
 
 impl IntoResponse for ApiError {
@@ -165,22 +154,16 @@ impl IntoResponse for ApiError {
 				"issuer_not_entitled",
 				format!("issuer {issuer} is entitled for another subject only"),
 			),
-			ApiError::NameTaken(e) => {
-				warn!("{e}");
-				(
-					StatusCode::CONFLICT,
-					"name_taken",
-					"this issuer's service account or project name is held by another account; an operator has to resolve it".to_string(),
-				)
-			}
-			ApiError::Zitadel(e) => {
-				warn!("zitadel error: {e:#}");
-				(
-					StatusCode::BAD_GATEWAY,
-					"zitadel_error",
-					"failed to provision service account and project in Zitadel".to_string(),
-				)
-			}
+			ApiError::NameTaken => (
+				StatusCode::CONFLICT,
+				"name_taken",
+				"this issuer's service account or project name is held by another account; an operator has to resolve it".to_string(),
+			),
+			ApiError::Zitadel => (
+				StatusCode::BAD_GATEWAY,
+				"zitadel_error",
+				"failed to provision service account and project in Zitadel".to_string(),
+			),
 		};
 		(status, Json(ErrorResponse { error: error.to_string(), message })).into_response()
 	}
@@ -204,36 +187,47 @@ async fn issue_credentials(
 	let prefix = state
 		.account_prefix(&claims.scheme)
 		.ok_or_else(|| ApiError::NotEntitled(issuer.clone()))?;
-	let entitlement = state
+	let (grant, duration) = state
 		.resolver
 		.resolve(&claims.scheme, &claims.domain, claims.port, &claims.path)
 		.ok_or_else(|| ApiError::NotEntitled(issuer.clone()))?;
 
 	state.verifier.verify(&claims, token).await.map_err(|e| {
-		info!("issuer verification failed: {e}");
+		info!("verification of issuer {issuer} failed: {e}");
 		ApiError::Verify(e)
 	})?;
 	// The account is named after the issuer alone: no fall-through.
-	if entitlement.subject.is_some() && entitlement.subject != claims.subject {
+	if grant.subject.is_some() && grant.subject != claims.subject {
 		info!("subject {:?} of issuer {issuer} is not entitled", claims.subject);
 		return Err(ApiError::WrongSubject(issuer));
 	}
 
-	let provisioned = state
-		.zitadel
-		.provision(
-			&claims.account_name(prefix),
-			&issuer,
-			&entitlement.org_id,
-			entitlement.duration,
-			&entitlement.instance_roles,
-			query.credential_type,
-		)
-		.await
-		.map_err(|e| match e.downcast::<NameTaken>() {
-			Ok(taken) => ApiError::NameTaken(taken),
-			Err(e) => ApiError::Zitadel(e),
-		})?;
+	// In a task of its own: a client that disconnects must not stop it between
+	// two writes, past its cleanup.
+	let provisioned = tokio::spawn({
+		let (state, issuer) = (state.clone(), issuer.clone());
+		let (name, org_id) = (claims.account_name(prefix), grant.org_id.clone());
+		let instance_roles = grant.instance_roles.clone();
+		async move {
+			state
+				.zitadel
+				.provision(
+					&name,
+					&issuer,
+					&org_id,
+					duration,
+					&instance_roles,
+					query.credential_type,
+				)
+				.await
+		}
+	})
+	.await
+	.unwrap_or_else(|panicked| Err(panicked.into()))
+	.map_err(|e| {
+		warn!("provisioning for issuer {issuer} failed: {e:#}");
+		if e.is::<NameTaken>() { ApiError::NameTaken } else { ApiError::Zitadel }
+	})?;
 
 	info!(
 		"issued {:?} for service account {} ({}) owning project {} in org {} with instance roles {:?} for issuer {issuer} (expires_at {})",
@@ -241,8 +235,8 @@ async fn issue_credentials(
 		provisioned.username,
 		provisioned.user_id,
 		provisioned.project_id,
-		entitlement.org_id,
-		entitlement.instance_roles,
+		grant.org_id,
+		grant.instance_roles,
 		provisioned.expires_at
 	);
 	let (secret, key) = match provisioned.credential {
@@ -275,17 +269,14 @@ mod tests {
 		time::Duration,
 	};
 
-	use aws_lc_rs::{
-		encoding::{AsDer, Pkcs8V1Der},
-		rsa::{KeyPair, KeySize},
-	};
 	use base64::{Engine as _, prelude::*};
 	use serde_json::{Value, json};
 
 	use super::*;
 	use crate::{
-		config::{GrantConfig, VerificationConfig, ZitadelConfig},
+		config::{GrantConfig, VerificationConfig},
 		verify::tests::{discovery, now, serve_issuer, sign, test_keypair},
+		zitadel::tests::{ok, status, stub},
 	};
 
 	/// Serves `router` on a local port and returns its URL.
@@ -306,7 +297,7 @@ mod tests {
 		}
 	}
 
-	/// zapp entitling `issuers`, in front of a Zitadel that only issues tokens.
+	/// zapp entitling `issuers`, in front of a Zitadel that provisions nothing.
 	async fn zapp(issuers: &[&str]) -> Arc<AppState> {
 		zapp_with(issuers.iter().map(|issuer| grant(issuer)).collect(), Some("zapp-insecure/"))
 			.await
@@ -316,33 +307,22 @@ mod tests {
 		grants: Vec<GrantConfig>,
 		account_prefix_http: Option<&str>,
 	) -> Arc<AppState> {
-		let token = json!({"access_token": "t", "token_type": "Bearer", "expires_in": 43199});
-		let zitadel =
-			serve(Router::new().route("/oauth/v2/token", post(|| async { Json(token) }))).await;
-		let key: Pkcs8V1Der = KeyPair::generate(KeySize::Rsa2048).unwrap().as_der().unwrap();
-		let key = BASE64_STANDARD.encode(key.as_ref());
-		// The label apart, for the hook that looks for committed keys.
-		let label = "PRIVATE KEY";
-		let key = format!("-----BEGIN {label}-----\n{key}\n-----END {label}-----\n");
-		let key_file = std::env::temp_dir().join(format!("zapp-{}.json", zitadel.replace('/', "")));
-		let key = json!({"type": "serviceaccount", "keyId": "k", "userId": "u", "key": key});
-		std::fs::write(&key_file, key.to_string()).unwrap();
-		let config = ZitadelConfig {
-			url: zitadel.parse().unwrap(),
-			key_file: key_file.clone(),
-			account_prefix_https: "zapp/".to_string(),
-			account_prefix_http: account_prefix_http.map(str::to_string),
-			default_duration: Duration::from_secs(3600),
-		};
-		let zitadel = ZitadelClient::new(&config).await.unwrap();
-		std::fs::remove_file(key_file).unwrap();
+		let (zitadel, _) = stub(|_, _| status(StatusCode::NOT_FOUND)).await;
+		zapp_at(zitadel, grants, account_prefix_http)
+	}
+
+	fn zapp_at(
+		zitadel: ZitadelClient,
+		grants: Vec<GrantConfig>,
+		account_prefix_http: Option<&str>,
+	) -> Arc<AppState> {
 		let verification = VerificationConfig { audience: "zapp".to_string(), timeout_secs: 10 };
 		Arc::new(AppState {
 			verifier: DomainVerifier::new(&verification).unwrap(),
-			resolver: StaticResolver::new(grants, config.default_duration),
+			resolver: StaticResolver::new(grants, Duration::from_secs(3600)),
 			zitadel: Arc::new(zitadel),
-			account_prefix_https: config.account_prefix_https,
-			account_prefix_http: config.account_prefix_http,
+			account_prefix_https: "zapp/".to_string(),
+			account_prefix_http: account_prefix_http.map(str::to_string),
 		})
 	}
 
@@ -440,6 +420,59 @@ mod tests {
 		// The pinned subject gets through to the mock Zitadel.
 		let (_, body) = answer_token(&state, &token("system:serviceaccount:ad:ad")).await;
 		assert_eq!(body["error"], "zitadel_error");
+	}
+
+	/// POSTs a valid token to the router in front of a Zitadel whose answer to
+	/// creating an account is `account`.
+	async fn post_credentials(
+		query: &str,
+		account: (StatusCode, Value),
+	) -> (StatusCode, HeaderMap, Value) {
+		let (key, jwks) = test_keypair();
+		let issuer = serve_issuer(&jwks, discovery).await;
+		let token = sign(&key, "test", json!({"iss": issuer, "aud": "zapp", "exp": now() + 300}));
+		let name = issuer.replace("http://", "zapp-insecure/");
+		let (zitadel, _) = stub(move |call, _| match call {
+			"POST /management/v1/users/machine" => account.clone(),
+			"POST /v2/users" => {
+				ok(json!({"result": [{"userId": "10", "username": name, "human": {}}]}))
+			}
+			"POST /management/v1/projects" => ok(json!({"id": "5"})),
+			"POST /management/v1/users/10/pats" => ok(json!({"token": "secret"})),
+			_ => ok(json!({})),
+		})
+		.await;
+		let state = zapp_at(zitadel, vec![grant(&issuer)], Some("zapp-insecure/"));
+		let url = serve(router(state)).await;
+		let response = reqwest::Client::new()
+			.post(format!("{url}/v1/credentials{query}"))
+			.bearer_auth(token)
+			.send()
+			.await
+			.unwrap();
+		let (status, headers) = (response.status(), response.headers().clone());
+		(status, headers, serde_json::from_str(&response.text().await.unwrap()).unwrap())
+	}
+
+	#[tokio::test]
+	async fn credentials_endpoint_answers() {
+		let created = || ok(json!({"userId": "10"}));
+
+		let (status, headers, body) = post_credentials("?type=pat", created()).await;
+		assert_eq!(status, StatusCode::OK, "{body}");
+		assert_eq!((&body["type"], &body["secret"]), (&json!("pat"), &json!("secret")));
+		assert_eq!((&body["user_id"], &body["project_id"]), (&json!("10"), &json!("5")));
+		assert!(body.get("key").is_none(), "{body}");
+		let source = concat!(env!("CARGO_PKG_REPOSITORY"), "/commit/", env!("GIT_COMMIT_HASH"));
+		assert!(headers[header::SERVER].to_str().unwrap().contains(source));
+
+		let (status, _, body) = post_credentials("?type=nope", created()).await;
+		assert_eq!((status, &body["error"]), (StatusCode::BAD_REQUEST, &json!("invalid_query")));
+
+		// A human user holds the name.
+		let conflict = (StatusCode::CONFLICT, json!({}));
+		let (status, _, body) = post_credentials("", conflict).await;
+		assert_eq!((status, &body["error"]), (StatusCode::CONFLICT, &json!("name_taken")));
 	}
 
 	#[test]

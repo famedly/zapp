@@ -26,16 +26,12 @@ async fn main() -> anyhow::Result<()> {
 	tracing_subscriber::fmt()
 		.with_env_filter(
 			tracing_subscriber::EnvFilter::try_from_default_env()
-				.unwrap_or_else(|_| "zapp=info".into()),
+				.unwrap_or_else(|_| "warn,zapp=info".into()),
 		)
 		.init();
 
 	let config_path = std::env::args().nth(1).unwrap_or_else(|| "zapp.toml".to_string());
 	let config = Config::load(&config_path)?;
-
-	if config.grants.is_empty() {
-		anyhow::bail!("no [[grants]] configured; nothing could ever be issued");
-	}
 
 	let zitadel = Arc::new(ZitadelClient::new(&config.zitadel).await?);
 
@@ -61,12 +57,7 @@ async fn main() -> anyhow::Result<()> {
 	let listener = tokio::net::TcpListener::bind(&config.listen)
 		.await
 		.with_context(|| format!("binding to {}", config.listen))?;
-	info!(
-		"zapp {} listening on {} ({})",
-		env!("CARGO_PKG_VERSION"),
-		config.listen,
-		server::SOURCE_OFFER
-	);
+	info!("{} listening on {}", server::SERVER_ID, config.listen);
 	// As PID 1, zapp would otherwise ignore SIGTERM until the SIGKILL.
 	let mut sigterm = signal(SignalKind::terminate()).context("handling SIGTERM")?;
 	axum::serve(listener, server::router(state))

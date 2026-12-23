@@ -22,7 +22,8 @@ pub enum Stage {
 	Fresh,
 	/// Older than the soft threshold: deactivate.
 	Soft,
-	/// Older than the hard threshold: deactivate and delete.
+	/// Older than the hard threshold: delete, once an earlier pass has
+	/// deactivated it.
 	Hard,
 }
 
@@ -40,7 +41,9 @@ pub fn stage(config: &GcConfig, now: OffsetDateTime, last_active: OffsetDateTime
 
 /// Runs garbage collection every `config.interval` until the process ends.
 pub async fn run(config: GcConfig, org_ids: BTreeSet<String>, zitadel: Arc<ZitadelClient>) {
-	let mut ticker = tokio::time::interval(config.interval);
+	// Not at once: after a downtime of zapp, clients get to renew first.
+	let start = tokio::time::Instant::now() + config.interval;
+	let mut ticker = tokio::time::interval_at(start, config.interval);
 	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 	loop {
 		ticker.tick().await;
@@ -96,36 +99,33 @@ async fn collect_account(
 	if stage == Stage::Fresh {
 		return Ok(());
 	}
-	info!(
-		"service account {} ({}) for issuer {} last active {last_active}: {stage:?} collection",
+	let who = format!(
+		"service account {} ({}) for issuer {}, last active {last_active}",
 		account.username, account.user_id, account.origin
 	);
+	// Read under the lock: a renewal may have recorded another one meanwhile.
+	let project_ids = zitadel.recorded_projects(org_id, &account.user_id).await?;
+
+	if stage == Stage::Hard && !account.active {
+		for project_id in &project_ids {
+			zitadel.remove_project(org_id, project_id).await?;
+			info!("deleted project {project_id} of {who}");
+		}
+		zitadel.delete_user(&account.user_id).await?;
+		info!("deleted {who}");
+		return Ok(());
+	}
 
 	// Deactivate the account first: it is the thing holding credentials.
 	if account.active {
 		zitadel.deactivate_user(&account.user_id).await?;
-		info!("deactivated service account {} ({})", account.username, account.user_id);
+		info!("deactivated {who}");
 	}
-
-	let mut projects = Vec::new();
-	for project_id in &account.project_ids {
-		let Some(status) = zitadel.project_status(org_id, project_id).await? else {
-			continue;
-		};
-		if status.active {
+	for project_id in &project_ids {
+		if zitadel.project_active(org_id, project_id).await? == Some(true) {
 			zitadel.deactivate_project(org_id, project_id).await?;
-			info!("deactivated project {project_id} of {}", account.username);
+			info!("deactivated project {project_id} of {who}");
 		}
-		projects.push(project_id.as_str());
-	}
-
-	if stage == Stage::Hard {
-		for project_id in projects {
-			zitadel.remove_project(org_id, project_id).await?;
-			info!("deleted project {project_id} of {}", account.username);
-		}
-		zitadel.delete_user(&account.user_id).await?;
-		info!("deleted service account {} ({})", account.username, account.user_id);
 	}
 	Ok(())
 }
@@ -135,7 +135,7 @@ mod tests {
 	use std::time::Duration;
 
 	use reqwest::StatusCode;
-	use serde_json::json;
+	use serde_json::{Value, json};
 
 	use super::*;
 	use crate::zitadel::tests::{machine_user, metadata, ok, paths, status, stub};
@@ -166,20 +166,27 @@ mod tests {
 		assert_eq!(stage(&config(), now, now + Duration::from_secs(3600)), Stage::Fresh);
 	}
 
-	/// The calls one pass makes over an account created in 2000 that never got
-	/// a credential and records project 1 (gone) and project 2 (active).
-	async fn pass(soft: u64, hard: u64) -> Vec<String> {
-		let (zitadel, calls) = stub(|call, _| match call {
-			"POST /v2/users" => ok(json!({"result": [machine_user("10", "zapp/a.example")]})),
+	/// The calls one pass makes over an account in `state`, created in 2000,
+	/// whose tokens are `pats` and which records project 1 (gone) and project 2
+	/// (active).
+	async fn pass(state: &'static str, pats: Value, soft: u64, hard: u64) -> Vec<String> {
+		let (zitadel, calls) = stub(move |call, _| match call {
+			"POST /v2/users" => {
+				let mut user = machine_user("10", "zapp/a.example");
+				user["state"] = json!(state);
+				ok(json!({"result": [user]}))
+			}
 			"POST /management/v1/users/10/metadata/_search" => {
 				metadata(&[("origin", "https://a.example"), ("creator.1", "1"), ("creator.2", "1")])
 			}
-			"GET /management/v1/projects/1" => status(StatusCode::NOT_FOUND),
+			"POST /management/v1/users/10/pats/_search" => ok(json!({"result": pats})),
+			"GET /management/v1/projects/1" | "DELETE /management/v1/projects/1" => {
+				status(StatusCode::NOT_FOUND)
+			}
 			"GET /management/v1/projects/2" => {
 				ok(json!({"project": {"id": "2", "state": "PROJECT_STATE_ACTIVE"}}))
 			}
-			"POST /management/v1/users/10/pats/_search"
-			| "POST /management/v1/users/10/keys/_search"
+			"POST /management/v1/users/10/keys/_search"
 			| "POST /v2/users/10/deactivate"
 			| "POST /management/v1/projects/2/_deactivate"
 			| "DELETE /management/v1/projects/2"
@@ -193,11 +200,18 @@ mod tests {
 		paths(&calls)
 	}
 
-	const DEACTIVATE: [&str; 8] = [
+	const ACTIVE: &str = "USER_STATE_ACTIVE";
+
+	/// The calls that find out an account's age.
+	const JUDGE: [&str; 4] = [
 		"POST /v2/users",
 		"POST /management/v1/users/10/metadata/_search",
 		"POST /management/v1/users/10/pats/_search",
 		"POST /management/v1/users/10/keys/_search",
+	];
+
+	const DEACTIVATE: [&str; 5] = [
+		"POST /management/v1/users/10/metadata/_search",
 		"POST /v2/users/10/deactivate",
 		"GET /management/v1/projects/1",
 		"GET /management/v1/projects/2",
@@ -206,12 +220,42 @@ mod tests {
 
 	#[tokio::test]
 	async fn soft_collection_only_deactivates() {
-		assert_eq!(pass(1, 1_000_000).await, DEACTIVATE);
+		let calls = pass(ACTIVE, json!([]), 1, 1_000_000).await;
+		assert_eq!(calls, [JUDGE.as_slice(), &DEACTIVATE].concat());
+	}
+
+	#[tokio::test]
+	async fn hard_collection_first_deactivates_an_active_account() {
+		let calls = pass(ACTIVE, json!([]), 1, 1).await;
+		assert_eq!(calls, [JUDGE.as_slice(), &DEACTIVATE].concat());
 	}
 
 	#[tokio::test]
 	async fn hard_collection_deletes_projects_then_the_account() {
-		let deletes = ["DELETE /management/v1/projects/2", "DELETE /v2/users/10"];
-		assert_eq!(pass(1, 1).await, [DEACTIVATE.as_slice(), &deletes].concat());
+		let deletes = [
+			"POST /management/v1/users/10/metadata/_search",
+			"DELETE /management/v1/projects/1",
+			"DELETE /management/v1/projects/2",
+			"DELETE /v2/users/10",
+		];
+		let calls = pass("USER_STATE_INACTIVE", json!([]), 1, 1).await;
+		assert_eq!(calls, [JUDGE.as_slice(), &deletes].concat());
+	}
+
+	#[tokio::test]
+	async fn recent_credential_protects_an_old_account() {
+		let recent = json!([
+			{"details": {"creationDate": "2000-01-01T00:00:00Z"}},
+			{"details": {"creationDate": "2999-01-01T00:00:00.123456Z"}},
+		]);
+		assert_eq!(pass(ACTIVE, recent, 1, 1).await, JUDGE);
+	}
+
+	#[tokio::test]
+	async fn unreadable_credential_dates_protect_an_account() {
+		for details in [json!({}), json!({"creationDate": "yesterday"})] {
+			let calls = pass("USER_STATE_INACTIVE", json!([{"details": details}]), 1, 1).await;
+			assert!(JUDGE.starts_with(&calls.iter().map(String::as_str).collect::<Vec<_>>()));
+		}
 	}
 }

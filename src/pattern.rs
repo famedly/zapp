@@ -5,9 +5,9 @@
 //! Matching of issuer URLs against wildcard patterns such as
 //! "https://*.famedly.dev/**" or "http://localhost:*/".
 
-/// Matches a verified issuer origin (scheme, domain, optional non-default
-/// port) plus normalized path ("" for root) against a full issuer pattern
-/// such as "https://*.famedly.dev/**" or "http://localhost:*/".
+/// Matches a claimed, not yet verified issuer origin (scheme, domain, optional
+/// non-default port) plus normalized path ("" for root) against a full issuer
+/// pattern such as "https://*.famedly.dev/**" or "http://localhost:*/".
 ///
 /// Wildcards (structurally enforced by [`validate_pattern`]):
 /// - The scheme matches exactly, or "*" matches any scheme. Since a "*"
@@ -80,9 +80,7 @@ fn segments_match(patterns: &[&str], values: &[&str]) -> bool {
 		}
 		Some(i) => {
 			let (head, tail) = (&patterns[..i], &patterns[i + 1..]);
-			// validate_pattern rejects a second "**"; never match one.
-			!tail.contains(&"**")
-				&& values.len() >= head.len() + tail.len()
+			values.len() >= head.len() + tail.len()
 				&& std::iter::zip(head, values).all(|(p, v)| segment_matches(p, v))
 				&& std::iter::zip(tail.iter().rev(), values.iter().rev())
 					.all(|(p, v)| segment_matches(p, v))
@@ -105,24 +103,14 @@ fn segment_matches(pattern: &str, value: &str) -> bool {
 	}
 }
 
-/// Validates the wildcard structure of a grant pattern:
-/// - the scheme and the port may each be exactly "*" (matching any scheme / any
-///   port), but '*' may not combine with other characters there (no "http*", no
-///   ":1*") and "**" is disallowed;
-/// - "**" in the host must be its own label (as in "a.**.dev") and may appear
-///   at most once per hostname;
-/// - "**" in the path must be its own segment (as in "/a/**/b") and may appear
-///   at most once per path;
-/// - any other host label or path segment may contain at most one '*';
-/// - it is lower case and does not spell out the scheme's default port, since
-///   no issuer could ever match it otherwise.
+const SCHEMES: &str = "must be a full issuer pattern starting with https:// (or http:// for local testing, or *:// for any scheme)";
+
+/// Refuses patterns outside the grammar of [`pattern_matches`], and ones no
+/// issuer could ever match.
 pub fn validate_pattern(pattern: &str) -> Result<(), String> {
 	let Some((scheme, host, port, path)) = split(pattern) else {
-		return Err("missing \"://\" after the scheme".to_string());
+		return Err(SCHEMES.to_string());
 	};
-	if scheme.contains('*') && scheme != "*" {
-		return Err(format!("a scheme wildcard must be exactly \"*\", got {scheme:?}"));
-	}
 	if let Some(port) = port
 		&& port != "*"
 		&& port.parse::<u16>().is_err()
@@ -133,17 +121,21 @@ pub fn validate_pattern(pattern: &str) -> Result<(), String> {
 	let default_port = match scheme {
 		"https" => Some(443),
 		"http" => Some(80),
-		_ => None,
+		"*" => None,
+		_ => return Err(SCHEMES.to_string()),
 	};
 	if default_port.is_some() && port.and_then(|port| port.parse::<u16>().ok()) == default_port {
 		return Err(format!("omit the default port of {scheme}://"));
 	}
-	// Issuer hosts and paths are lower case.
-	if pattern.bytes().any(|b| b.is_ascii_uppercase()) {
-		return Err("must be lower case".to_string());
-	}
-	if host.is_empty() {
-		return Err("missing host".to_string());
+	// The characters `parse_claims` accepts in an issuer, plus the wildcard.
+	if !pattern
+		.bytes()
+		.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' | b':' | b'/'))
+	{
+		return Err(
+			"only lower-case letters, digits and - _ . * : / can match an issuer (write IDN hosts as punycode)"
+				.to_string(),
+		);
 	}
 	validate_wildcard_segments(host.split('.'), "host label", "hostname")?;
 	validate_wildcard_segments(path.split('/').filter(|s| !s.is_empty()), "path segment", "path")
@@ -209,6 +201,8 @@ mod tests {
 		assert!(https_matches(p, "app-staging.famedly.dev", ""));
 		assert!(!https_matches(p, "app.famedly.dev", ""));
 		assert!(!https_matches(p, "app-1.b.famedly.dev", ""));
+		// Prefix and suffix must not match the same characters.
+		assert!(!https_matches("https://a-*-a.famedly.dev", "a-a.famedly.dev", ""));
 	}
 
 	#[test]
@@ -308,6 +302,7 @@ mod tests {
 
 		// Missing scheme separator.
 		assert!(validate_pattern("*.famedly.dev").is_err());
+		assert!(validate_pattern("ftp://a.dev/").is_err());
 		// '*' in the scheme and the port must be the whole value; "**"
 		// is disallowed there entirely.
 		assert!(validate_pattern("http*://a.dev/").is_err());
@@ -335,5 +330,9 @@ mod tests {
 		// Issuer hosts and paths are lower case.
 		assert!(validate_pattern("https://A.dev/k8s").is_err());
 		assert!(validate_pattern("https://a.dev/K8s").is_err());
+		// Characters no issuer can carry.
+		assert!(validate_pattern("https://münchen.dev/k8s").is_err());
+		assert!(validate_pattern("https://a.dev/k8s ").is_err());
+		assert!(validate_pattern("https://a.dev/k8s?x").is_err());
 	}
 }
