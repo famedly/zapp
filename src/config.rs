@@ -8,6 +8,8 @@ use anyhow::Context;
 use serde::Deserialize;
 use url::Url;
 
+use crate::pattern::{pattern_matches, validate_pattern};
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -19,7 +21,6 @@ pub struct Config {
 	pub verification: VerificationConfig,
 	/// Garbage collection of service accounts whose issuer stopped
 	/// renewing. Disabled when absent.
-	#[serde(default)]
 	pub gc: Option<GcConfig>,
 	/// Statically configured issuer grants, matched in order.
 	#[serde(default)]
@@ -31,22 +32,15 @@ pub struct Config {
 pub struct ZitadelConfig {
 	/// Base URL of the Zitadel instance, e.g. "https://auth.example.com".
 	pub url: Url,
-	/// Path to the private key JSON of the Zitadel service user zapp acts
-	/// as (Zitadel console: service user → Keys → New → JSON). The service
-	/// user must be allowed to manage users, projects and project members
-	/// in every organisation named by a grant (IAM_OWNER, or ORG_OWNER on
-	/// each of them).
+	/// Private key JSON of the service user zapp acts as; its roles:
+	/// docs/configuration.md#running-it.
 	pub key_file: PathBuf,
 	/// Prefix for service account (and project) names of https issuers:
 	/// "<prefix><host>[:<port>][/<path>]". Used verbatim, so include a
 	/// trailing separator (e.g. "zapp/") if one is wanted.
 	#[serde(default = "default_account_prefix")]
 	pub account_prefix_https: String,
-	/// Prefix for service account names of plain-http issuers. Optional: if
-	/// unset, http issuers are rejected outright. Neither prefix may start
-	/// with the other, since the prefix is the only place the scheme is
-	/// encoded in the service account name.
-	#[serde(default)]
+	/// The same for plain-http issuers; if unset, they are rejected.
 	pub account_prefix_http: Option<String>,
 	/// Default lifetime of the credential (personal access token or machine
 	/// key) issued for a service account, e.g. "24h" or "30m".
@@ -97,7 +91,7 @@ pub struct GcConfig {
 
 /// A statically configured grant: issuers matching `pattern` are entitled to
 /// a service account and project in the given Zitadel organisation.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantConfig {
 	/// Issuer pattern, e.g. "https://*.famedly.dev/**"; grammar in [`crate::pattern::pattern_matches`].
@@ -124,7 +118,6 @@ pub struct GrantConfig {
 	/// The only `sub` the issuer's token may carry, e.g.
 	/// "system:serviceaccount:ad:account-discovery". Without it, every
 	/// workload the issuer signs tokens for gets this grant's account.
-	#[serde(default)]
 	pub subject: Option<String>,
 }
 
@@ -137,6 +130,9 @@ impl Config {
 	}
 
 	fn validated(mut self) -> anyhow::Result<Self> {
+		if self.grants.is_empty() {
+			anyhow::bail!("no [[grants]] configured; nothing could ever be issued");
+		}
 		// The Zitadel client resolves API paths relative to the base URL,
 		// so it must denote a directory.
 		if !self.zitadel.url.path().ends_with('/') {
@@ -155,8 +151,8 @@ impl Config {
 			anyhow::bail!("verification.timeout_secs must be positive");
 		}
 		if let Some(gc) = &self.gc {
-			if gc.interval.is_zero() || gc.soft.is_zero() || gc.hard.is_zero() {
-				anyhow::bail!("gc.interval, gc.soft and gc.hard must be positive");
+			if gc.interval.is_zero() {
+				anyhow::bail!("gc.interval must be positive");
 			}
 			if gc.hard < gc.soft {
 				anyhow::bail!("gc.hard must not be shorter than gc.soft");
@@ -176,16 +172,7 @@ impl Config {
 			}
 		}
 		for (index, grant) in self.grants.iter().enumerate() {
-			if !grant.pattern.starts_with("https://")
-				&& !grant.pattern.starts_with("http://")
-				&& !grant.pattern.starts_with("*://")
-			{
-				anyhow::bail!(
-					"grant pattern {:?} must be a full issuer pattern starting with https:// (or http:// for local testing, or *:// for any scheme)",
-					grant.pattern
-				);
-			}
-			if let Err(reason) = crate::pattern::validate_pattern(&grant.pattern) {
+			if let Err(reason) = validate_pattern(&grant.pattern) {
 				anyhow::bail!("invalid grant pattern {:?}: {reason}", grant.pattern);
 			}
 			// A "*://" scheme wildcard also matches plain-http issuers,
@@ -224,16 +211,18 @@ impl Config {
 						grant.pattern
 					);
 				}
+			}
+			if grant.subject.is_some() && !grant.pattern.contains('*') {
 				// The first match decides; an earlier one voids the pin.
 				let issuer = Url::parse(&grant.pattern)
 					.with_context(|| format!("grant pattern {:?}", grant.pattern))?;
 				let (domain, port) = (issuer.host_str().unwrap_or_default(), issuer.port());
 				let path = issuer.path().trim_end_matches('/');
 				if let Some(earlier) = self.grants[..index].iter().find(|earlier| {
-					crate::pattern::pattern_matches(&earlier.pattern, "https", domain, port, path)
+					pattern_matches(&earlier.pattern, issuer.scheme(), domain, port, path)
 				}) {
 					anyhow::bail!(
-						"grant pattern {:?} has instance_roles, but the earlier grant pattern {:?} also matches its issuer and would be used instead; move it up",
+						"grant pattern {:?} has a subject, but the earlier grant pattern {:?} also matches its issuer and would be used instead; move it up",
 						grant.pattern,
 						earlier.pattern
 					);
@@ -302,7 +291,7 @@ mod tests {
 	use super::*;
 
 	fn parse(toml: &str) -> anyhow::Result<Config> {
-		toml::from_str::<Config>(toml).map_err(anyhow::Error::from)?.validated()
+		toml::from_str::<Config>(toml)?.validated()
 	}
 
 	const MINIMAL: &str = r#"
@@ -340,10 +329,7 @@ org_id = "123456789012345678"
 
 	#[test]
 	fn parses_humantime_durations() {
-		let toml = MINIMAL.replace(
-			"key_file = \"/run/secrets/zapp-key.json\"",
-			"key_file = \"/run/secrets/zapp-key.json\"\ndefault_duration = \"30m\"",
-		) + "duration = \"12h\"\n";
+		let toml = with_zitadel("default_duration = \"30m\"") + "duration = \"12h\"\n";
 		let config = parse(&toml).expect("valid config");
 		assert_eq!(config.zitadel.default_duration, Duration::from_secs(30 * 60));
 		assert_eq!(config.grants[0].duration, Some(Duration::from_secs(12 * 60 * 60)));
@@ -368,10 +354,8 @@ org_id = "123456789012345678"
 	fn http_grants_require_http_prefix() {
 		let without_prefix = MINIMAL.replace("https://trusted", "http://trusted");
 		assert!(parse(&without_prefix).is_err());
-		let with_prefix = without_prefix.replace(
-			"key_file = \"/run/secrets/zapp-key.json\"",
-			"key_file = \"/run/secrets/zapp-key.json\"\naccount_prefix_http = \"zapp-insecure/\"",
-		);
+		let with_prefix = with_zitadel("account_prefix_http = \"zapp-insecure/\"")
+			.replace("https://trusted", "http://trusted");
 		assert!(parse(&with_prefix).is_ok());
 	}
 
@@ -383,6 +367,11 @@ org_id = "123456789012345678"
 		let reversed = "account_prefix_http = \"zapp-\"\naccount_prefix_https = \"zapp-s/\"";
 		assert!(parse(&with_zitadel(reversed)).is_err());
 		assert!(parse(&with_zitadel("account_prefix_http = \"zapp-insecure/\"")).is_ok());
+	}
+
+	#[test]
+	fn grants_are_required() {
+		assert!(parse(MINIMAL.split("[[grants]]").next().unwrap()).is_err());
 	}
 
 	#[test]
@@ -425,12 +414,7 @@ org_id = "123456789012345678"
 	#[test]
 	fn rejects_bad_prefixes() {
 		for prefix in ["", "za pp", "za@pp"] {
-			let toml = MINIMAL.replace(
-				"key_file = \"/run/secrets/zapp-key.json\"",
-				&format!(
-					"key_file = \"/run/secrets/zapp-key.json\"\naccount_prefix_https = \"{prefix}\""
-				),
-			);
+			let toml = with_zitadel(&format!("account_prefix_https = \"{prefix}\""));
 			assert!(parse(&toml).is_err(), "prefix {prefix:?} should be rejected");
 		}
 	}
@@ -448,7 +432,9 @@ org_id = "123456789012345678"
 
 		assert!(gc("36h", "24h").is_err(), "hard shorter than soft");
 		assert!(gc("12h", "36h").is_err(), "soft shorter than default_duration");
-		assert!(gc("0s", "36h").is_err());
+		let zero_interval =
+			format!("{MINIMAL}\n[gc]\ninterval = \"0s\"\nsoft = \"24h\"\nhard = \"36h\"\n");
+		assert!(parse(&zero_interval).is_err());
 		assert!(parse(MINIMAL).expect("valid config").gc.is_none());
 
 		// Only lifetimes a grant actually hands out count.
@@ -483,14 +469,15 @@ org_id = "123456789012345678"
 	}
 
 	#[test]
-	fn instance_roles_grant_must_not_be_shadowed() {
+	fn grant_with_subject_must_not_be_shadowed() {
 		const WILDCARD: &str =
 			"\n[[grants]]\npattern = \"https://**.example.com/**\"\norg_id = \"1\"\n";
-		let pinned = MINIMAL.to_string()
-			+ "instance_roles = [\"IAM_OWNER_VIEWER\"]\nsubject = \"system:serviceaccount:ad:ad\"\n";
-		assert!(parse(&(pinned.clone() + WILDCARD)).is_ok());
-		let (head, grant) = pinned.split_at(pinned.find("[[grants]]").unwrap());
-		assert!(parse(&format!("{head}{WILDCARD}\n{grant}")).is_err());
+		for roles in ["", "instance_roles = [\"IAM_OWNER_VIEWER\"]\n"] {
+			let pinned = format!("{MINIMAL}{roles}subject = \"system:serviceaccount:ad:ad\"\n");
+			assert!(parse(&(pinned.clone() + WILDCARD)).is_ok());
+			let (head, grant) = pinned.split_at(pinned.find("[[grants]]").unwrap());
+			assert!(parse(&format!("{head}{WILDCARD}\n{grant}")).is_err());
+		}
 	}
 
 	#[test]

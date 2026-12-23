@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::{path::Path, process::Command};
+use std::process::Command;
 
 fn main() {
 	println!("cargo:rerun-if-env-changed=GIT_COMMIT_HASH");
@@ -12,18 +12,13 @@ fn main() {
 
 	let hash = git(&["rev-parse", "HEAD"]).expect("git should output rev");
 	println!("cargo:rustc-env=GIT_COMMIT_HASH={hash}");
+	// A packed branch has no loose ref; cargo treats a missing file as stale.
 	// --git-path also finds refs in a linked worktree's common dir.
 	let mut watched = vec!["HEAD".to_string()];
 	watched.extend(git(&["symbolic-ref", "--quiet", "HEAD"]));
 	for name in watched {
 		let path = git(&["rev-parse", "--git-path", &name]).expect("git should output a path");
 		println!("cargo:rerun-if-changed={path}");
-	}
-	// Cargo treats a missing watched file as always stale.
-	let packed =
-		git(&["rev-parse", "--git-path", "packed-refs"]).expect("git should output a path");
-	if Path::new(&packed).exists() {
-		println!("cargo:rerun-if-changed={packed}");
 	}
 }
 

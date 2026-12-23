@@ -41,9 +41,10 @@ On every change to `src/` or `deploy/chart/`, Tilt:
 Flux installs it with platform-gitops' values, so the test covers the binary,
 the chart and its configuration together.
 
-`tilt down` hands the `HelmRelease` back to platform-gitops, which restores its
-chart and image. While Tilt runs, platform-gitops changes nothing else in the
-identity chart's values either.
+`tilt down --context kind-data-1 --file tests/cluster/Tiltfile`, with the
+context of `tilt up`, hands the `HelmRelease` back to platform-gitops, which
+restores its chart and image. While Tilt runs, platform-gitops changes nothing
+else in the identity chart's values either.
 
 ## End to end
 

@@ -6,19 +6,6 @@ use std::time::Duration;
 
 use crate::{config::GrantConfig, pattern::pattern_matches};
 
-/// The entitlement resolved for an issuer: the Zitadel organisation in
-/// which its service account and project live, and how long the issued
-/// credential is valid.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Entitlement {
-	pub org_id: String,
-	pub duration: Duration,
-	/// Roles on the whole Zitadel instance, on top of owning the project.
-	pub instance_roles: Vec<String>,
-	/// The only `sub` the issuer's token may carry, if pinned.
-	pub subject: Option<String>,
-}
-
 /// Matches issuers against the configured grants, in order.
 pub struct StaticResolver {
 	grants: Vec<GrantConfig>,
@@ -30,23 +17,19 @@ impl StaticResolver {
 		Self { grants, default_duration }
 	}
 
-	/// The entitlement of the first grant matching the issuer, if any.
+	/// The first grant matching the issuer, if any, and how long a credential
+	/// it hands out is valid.
 	pub fn resolve(
 		&self,
 		scheme: &str,
 		domain: &str,
 		port: Option<u16>,
 		path: &str,
-	) -> Option<Entitlement> {
+	) -> Option<(&GrantConfig, Duration)> {
 		self.grants
 			.iter()
 			.find(|grant| pattern_matches(&grant.pattern, scheme, domain, port, path))
-			.map(|grant| Entitlement {
-				org_id: grant.org_id.clone(),
-				duration: grant.duration.unwrap_or(self.default_duration),
-				instance_roles: grant.instance_roles.clone(),
-				subject: grant.subject.clone(),
-			})
+			.map(|grant| (grant, grant.duration.unwrap_or(self.default_duration)))
 	}
 }
 
@@ -108,27 +91,15 @@ mod tests {
 		};
 		let resolver =
 			StaticResolver::new(vec![central, grant("https://**.famedly.dev/**", "2")], 24 * hour);
-		let resolve = |domain: &str, path: &str| resolver.resolve("https", domain, None, path);
+		let resolve = |domain: &str| resolver.resolve("https", domain, None, "/k8s");
 
-		assert_eq!(
-			resolve("central.famedly.dev", "/k8s"),
-			Some(Entitlement {
-				org_id: "1".to_string(),
-				duration: hour,
-				instance_roles: vec!["IAM_OWNER_VIEWER".to_string()],
-				subject: Some("system:serviceaccount:ad:ad".to_string()),
-			})
-		);
-		assert_eq!(
-			resolve("data.famedly.dev", "/k8s"),
-			Some(Entitlement {
-				org_id: "2".to_string(),
-				duration: 24 * hour,
-				instance_roles: Vec::new(),
-				subject: None,
-			})
-		);
-		assert_eq!(resolve("famedly.example", "/k8s"), None);
+		let (grant, duration) = resolve("central.famedly.dev").unwrap();
+		assert_eq!((grant.org_id.as_str(), duration), ("1", hour));
+		assert_eq!(grant.instance_roles, ["IAM_OWNER_VIEWER"]);
+		assert_eq!(grant.subject.as_deref(), Some("system:serviceaccount:ad:ad"));
+		let (grant, duration) = resolve("data.famedly.dev").unwrap();
+		assert_eq!((grant.org_id.as_str(), duration), ("2", 24 * hour));
+		assert!(resolve("famedly.example").is_none());
 	}
 
 	#[test]

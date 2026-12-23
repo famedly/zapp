@@ -17,15 +17,17 @@ change to the chart or to how zapp talks to Zitadel also needs `tests/cluster`
 `local/smoke.sh` must pass.
 
 The chart lives in `deploy/chart`, so code and chart change in the same pull
-request. `chart.yml` is hand-written; the other workflows are generated from
-`flake.nix` by famedly/engineering-standards (`nix run .#filegen-activate`).
+request. `chart.yml` is hand-written; every file marked generated in
+`.gitattributes` comes from `flake.nix` and `nix/` through
+famedly/engineering-standards (`nix run .#filegen-activate`).
 
 ## Invariants
 
 - **Accounts are recognised by `origin` metadata, projects by `creator.*`
-  metadata**, never by name or membership, which the account itself can change
-  (docs/how-it-works.md, "Trust model"). A name held by someone else is an
-  error, never adopted.
+  metadata**, not by name or membership, which the account itself can change
+  (docs/how-it-works.md, "Trust model"). A name whose metadata points to someone
+  else is an error; only an unmarked one, left by an interrupted create, is
+  adopted.
 - **Every token needs this zapp's own audience**, so it is useless at another
   zapp.
 - **`instance_roles` only on grants for an exact `https://` issuer and one

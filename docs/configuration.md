@@ -45,19 +45,20 @@ issuer decides.
 | `subject`        | the only `sub` the token may carry; without it, every workload of the issuer gets this account |
 | `instance_roles` | roles on the whole Zitadel instance, e.g. `["IAM_OWNER_VIEWER"]`                               |
 
-A token with another `sub` gets `403`; later grants are not tried.
+A token with another `sub` gets `403`; later grants are not tried. zapp refuses
+to start when an earlier grant matches the issuer of an exact pattern with a
+`subject`: the `subject` would never be checked.
 
 `instance_roles` [reach across every organisation](how-it-works.md#trust-model).
 zapp only starts with them when the grant
 
-- has a `subject`,
-- has an exact `https://` pattern, without `*`,
-- comes before any other grant that matches the same issuer.
+- has a `subject`, and
+- has an exact `https://` pattern, without `*`.
 
 ### Patterns
 
 A pattern is a full issuer URL with wildcards, such as
-`https://*.famedly.dev/**`. It is lower case.
+`https://*.famedly.dev/**`. It is lower case, with IDN hosts as punycode.
 
 | Part   | Wildcards                                                                          | Left out                     |
 | ------ | ---------------------------------------------------------------------------------- | ---------------------------- |
@@ -85,7 +86,6 @@ prefix instead of `<scheme>://`.
 | `https://app.famedly.dev/k8s/c1` | `account_prefix_https = "zapp/"`, the default      | `zapp/app.famedly.dev/k8s/c1`   |
 | `http://localhost:39231/`        | `account_prefix_http = "zapp-insecure/"`, optional | `zapp-insecure/localhost:39231` |
 
-- Without `account_prefix_http`, zapp rejects http issuers.
 - Neither prefix may start with the other: only the prefix tells the schemes
   apart.
 - zapp adds no separator, so end the prefix with one, e.g. `/`.
