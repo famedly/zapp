@@ -8,8 +8,8 @@ image:
   # Built by famedly/zapp (.github/workflows/rust-image.yml) into its Harbor
   # project, for amd64 and arm64.
   repository: registry.famedly.net/zapp/zapp
-  # Required: vX.Y.Z for a release, next@sha256:<digest> for a build of
-  # next, pr-<number> for a pull request.
+  # Defaults to the chart's appVersion: a published chart names the image built
+  # from the same commit. Required from a checkout.
   tag: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []

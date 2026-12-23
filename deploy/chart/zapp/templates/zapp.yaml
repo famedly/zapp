@@ -114,7 +114,7 @@ spec:
               mountPath: /etc/zapp/config
       containers:
         - name: zapp
-          image: {{ printf "%s:%s" .Values.image.repository (required "image.tag is required: the zapp image tag" .Values.image.tag) | quote }}
+          image: {{ printf "%s:%s" .Values.image.repository (include "zapp.tag" .) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           # Appended to the image's entrypoint, the binary.
           args: ["/etc/zapp/config/zapp.toml"]

@@ -86,6 +86,69 @@
             # is put on PATH through the prek wrapper and the devshell.
             settings.formatter.mdformat.command = "mdformat";
           };
+
+          # After the image is signed, so that a published chart never names an
+          # image that does not exist.
+          githubActions.workflows.rust-image.jobs.publish.steps = lib.mkAfter [
+            {
+              # Of a release the versions are the tag's.
+              name = "Check the release version";
+
+              if_ = "startsWith(github.ref, 'refs/tags/v')";
+
+              run = ''
+                tag="''${GITHUB_REF_NAME#v}"
+                cargo="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+                version="$(yq .version deploy/chart/zapp/Chart.yaml)"
+                status=0
+                if [ "$version" != "$tag" ]; then
+                  echo "::error file=deploy/chart/zapp/Chart.yaml::version $version is not the tag's $tag"
+                  status=1
+                fi
+                if [ "$cargo" != "$tag" ]; then
+                  echo "::error file=Cargo.toml::version $cargo is not the tag's $tag"
+                  status=1
+                fi
+                exit "$status"
+              '';
+            }
+            {
+              # What the chart below names as its appVersion.
+              name = "Tag the image with its commit";
+
+              shell = "nix shell --inputs-from . nixpkgs#skopeo --command bash -e {0}";
+
+              env.IMAGE = "registry.famedly.net/zapp/zapp";
+
+              run = ''
+                skopeo copy --all --preserve-digests \
+                  "docker://$IMAGE@$(cat digests/list)" "docker://$IMAGE:$GITHUB_SHA"
+              '';
+            }
+            {
+              name = "Publish the chart";
+
+              env = {
+                CHARTS = "oci://registry.famedly.net/zapp/charts";
+                BRANCH = "\${{ github.head_ref || github.ref_name }}";
+              };
+
+              # helm comes with the runner image and logs in as Docker does.
+              run = ''
+                chart=deploy/chart/zapp
+                helm lint --strict --values "$chart/ci/lint-values.yaml" "$chart"
+                sh "$chart/ci/test.sh"
+                case "$GITHUB_REF" in
+                  refs/tags/v*) version="''${GITHUB_REF_NAME#v}" ;;
+                  # g: a short SHA of digits with a leading 0 would be no valid version.
+                  *) version="$(yq .version "$chart/Chart.yaml")-''${BRANCH//[^A-Za-z0-9-]/-}.g''${GITHUB_SHA::7}" ;;
+                esac
+                helm package "$chart" --version "$version" --app-version "$GITHUB_SHA" --destination "$RUNNER_TEMP"
+                helm push "$RUNNER_TEMP/zapp-$version.tgz" "$CHARTS"
+                echo "Pushed \`$CHARTS/zapp:$version\`" >>"$GITHUB_STEP_SUMMARY"
+              '';
+            }
+          ];
         };
     };
 }
