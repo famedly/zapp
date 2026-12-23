@@ -34,22 +34,12 @@ release = "identity-zapp"
 # the OCIRepository pulls the same artifact as famedly-zot:5050.
 registry = "localhost:5050/zapp/charts"
 
-# Built with platform-gitops' local/rust.Dockerfile, from the host's crate
-# cache, with the commit build.rs would read from git. Tilt loads the image into
-# the kind cluster itself (`kind load`): no push.
-platform_gitops = os.getenv("PLATFORM_GITOPS_DIR", root + "/../platform-gitops")
+# The image CI publishes, around a binary compiled here (build-image.sh). Tilt
+# loads it into the kind cluster itself (`kind load`): no push.
 custom_build(
     image,
-    " ".join([
-        "docker buildx build --load",
-        "-f " + platform_gitops + "/local/rust.Dockerfile",
-        "--build-context cargo=$HOME/.cargo/registry",
-        "--build-arg BIN=zapp --build-arg WORKDIR=/app",
-        "--build-arg GIT_COMMIT_HASH=$(git -C " + root + " rev-parse HEAD)",
-        "-t $EXPECTED_REF",
-        root,
-    ]),
-    deps=[root + "/src", root + "/build.rs", root + "/Cargo.toml", root + "/Cargo.lock"],
+    "sh " + root + "/tests/cluster/build-image.sh $EXPECTED_REF",
+    deps=[root + "/" + path for path in ["Cargo.toml", "Cargo.lock", "build.rs", "src", "flake.nix", "flake.lock", ".github/build-image.nix", "tests/cluster/build-image.sh"]],
 )
 
 kubectl = "kubectl -n " + namespace
