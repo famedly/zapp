@@ -71,4 +71,6 @@ resources:
     cpu: 10m
     memory: 32Mi
   limits:
-    memory: 64Mi
+    # Room for what the Gateway passes on at most: 1024 requests with 60 KB of
+    # headers, which are read before zapp can refuse them.
+    memory: 128Mi

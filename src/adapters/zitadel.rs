@@ -363,7 +363,12 @@ impl ZitadelClient {
 		if let Some(body) = &body {
 			request = request.json(body);
 		}
-		send(request).await
+		let answer = send(request).await;
+		if answer.as_ref().is_err_and(|e| has_status(e, StatusCode::UNAUTHORIZED)) {
+			// Refused before its time: the next request gets a new one.
+			*self.token.lock().await = None;
+		}
+		answer
 	}
 }
 

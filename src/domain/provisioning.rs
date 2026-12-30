@@ -77,6 +77,12 @@ impl Provisioner {
 		Self { zitadel, gc_lock: RwLock::new(()) }
 	}
 
+	/// Waits for the account that is being made or collected, whose client may
+	/// be gone: stopped halfway, it would lack its mark.
+	pub async fn finish(&self) {
+		drop(self.gc_lock.write().await);
+	}
+
 	/// Ensures that in organisation `org_id` an active service account `name`
 	/// and an active project `name` exist, that the service account records
 	/// itself as creator of the project (metadata), owns it and holds exactly

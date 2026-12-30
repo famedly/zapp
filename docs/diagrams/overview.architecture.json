@@ -1,0 +1,90 @@
+{
+	"schema_version": 1,
+	"diagram_type": "architecture",
+	"meta": {
+		"title": "What does zapp do?",
+		"locale": "en",
+		"output": "overview.html",
+		"quality_profile": "showcase",
+		"legend": {
+			"mode": "hidden"
+		}
+	},
+	"layout": {
+		"mode": "grid"
+	},
+	"components": [
+		{
+			"id": "client",
+			"type": "frontend",
+			"icon": "server",
+			"label": "Client",
+			"sublabel": "e.g. Account Discovery",
+			"row": 1,
+			"col": 0
+		},
+		{
+			"id": "zapp",
+			"type": "backend",
+			"icon": "gateway",
+			"label": "zapp",
+			"sublabel": "Next to one Zitadel",
+			"row": 1,
+			"col": 1
+		},
+		{
+			"id": "zitadel",
+			"type": "security",
+			"icon": "key",
+			"label": "Zitadel",
+			"sublabel": "Account and project",
+			"row": 1,
+			"col": 2
+		},
+		{
+			"id": "issuer",
+			"type": "external",
+			"icon": "lock",
+			"label": "The client's issuer",
+			"sublabel": "e.g. its cluster",
+			"row": 0,
+			"col": 1
+		}
+	],
+	"connections": [
+		{
+			"id": "ask",
+			"from": "client",
+			"to": "zapp",
+			"label": "1. Token",
+			"variant": "emphasis"
+		},
+		{
+			"id": "verify",
+			"from": "zapp",
+			"to": "issuer",
+			"label": "2. Genuine?",
+			"variant": "security"
+		},
+		{
+			"id": "provision",
+			"from": "zapp",
+			"to": "zitadel",
+			"label": "3. Provision",
+			"variant": "emphasis"
+		},
+		{
+			"id": "answer",
+			"from": "zapp",
+			"to": "client",
+			"label": "4. Credential"
+		},
+		{
+			"id": "use",
+			"from": "client",
+			"to": "zitadel",
+			"label": "5. Use Zitadel",
+			"variant": "security"
+		}
+	]
+}

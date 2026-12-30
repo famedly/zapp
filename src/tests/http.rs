@@ -4,7 +4,7 @@
 
 use std::{
 	sync::{
-		Arc,
+		Arc, Mutex,
 		atomic::{AtomicUsize, Ordering},
 	},
 	time::Duration,
@@ -16,6 +16,7 @@ use axum::{
 };
 use base64::{Engine as _, prelude::*};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use super::{ok, status, stub};
 use crate::{
@@ -24,7 +25,7 @@ use crate::{
 			DomainVerifier,
 			tests::{discovery, now, serve_issuer, sign, test_keypair},
 		},
-		http::{AppState, router},
+		http::{AppState, REQUESTS_AT_ONCE, router},
 		zitadel::ZitadelClient,
 	},
 	config::VerificationConfig,
@@ -81,6 +82,7 @@ fn zapp_at(
 			provisioner: Arc::new(Provisioner::new(Box::new(zitadel))),
 		},
 		zitadel_url: "https://auth.example/".parse().unwrap(),
+		slots: Semaphore::new(REQUESTS_AT_ONCE),
 	})
 }
 
@@ -135,6 +137,49 @@ async fn only_entitled_issuers_are_contacted_and_failures_look_alike() {
 	assert_eq!(requests.load(Ordering::SeqCst), 1, "contacted");
 	assert_eq!(answered.0, StatusCode::UNAUTHORIZED);
 	assert_eq!(answered, answer(&state, silent).await);
+}
+
+/// What zapp logs while it answers a token naming `issuer`.
+async fn logged(state: &Arc<AppState>, issuer: &str) -> String {
+	let log = Arc::new(Mutex::new(Vec::new()));
+	let writer = log.clone();
+	let subscriber = tracing_subscriber::fmt()
+		.with_writer(move || LogWriter(writer.clone()))
+		.with_max_level(tracing::Level::INFO)
+		.finish();
+	let guard = tracing::subscriber::set_default(subscriber);
+	answer(state, issuer).await;
+	drop(guard);
+	String::from_utf8(std::mem::take(&mut *log.lock().unwrap())).unwrap()
+}
+
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+	fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+		self.0.lock().unwrap().write(line)
+	}
+
+	fn flush(&mut self) -> std::io::Result<()> {
+		Ok(())
+	}
+}
+
+#[tokio::test]
+async fn every_refusal_is_one_short_log_line_with_its_reason() {
+	let state = zapp(&["http://127.0.0.1:1"]).await;
+	for (issuer, expected) in [
+		("https://other.example", r#"issuer="https://other.example""#),
+		("https://other.example", "no grant matches"),
+		("http://127.0.0.1:1", "refused"),
+		("not a url\nfaked line", r"not a url\\nfaked line"),
+		(&format!("https://other.example/{}", "a".repeat(5000)), "no grant matches"),
+	] {
+		let log = logged(&state, issuer).await;
+		assert!(log.contains("credential refused") && log.contains(expected), "{log}");
+		assert_eq!(log.lines().count(), 1, "{log}");
+		assert!(log.len() < 1500, "{} bytes", log.len());
+	}
 }
 
 #[tokio::test]
@@ -199,4 +244,31 @@ async fn credentials_endpoint_answers() {
 	let conflict = (StatusCode::CONFLICT, json!({}));
 	let (status, _, body) = post_credentials("", conflict).await;
 	assert_eq!((status, &body["error"]), (StatusCode::CONFLICT, &json!("name_taken")));
+}
+
+#[tokio::test]
+async fn a_flood_is_turned_away_and_leaves_room_again() {
+	// Accepts connections and never answers.
+	let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let issuer = format!("http://{}", silent.local_addr().unwrap());
+	let state = zapp(&[&issuer]).await;
+
+	let mut flood = tokio::task::JoinSet::new();
+	for _ in 0..REQUESTS_AT_ONCE {
+		let (state, issuer) = (state.clone(), issuer.clone());
+		flood.spawn(async move { answer(&state, &issuer).await });
+	}
+	// Each asks the issuer, so each has its slot.
+	let mut asked = Vec::new();
+	for _ in 0..REQUESTS_AT_ONCE {
+		asked.push(silent.accept().await.unwrap());
+	}
+	let (status, body) = answer(&state, &issuer).await;
+	assert_eq!((status, &body["error"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("busy")));
+
+	drop((asked, silent));
+	while let Some(answered) = flood.join_next().await {
+		assert_eq!(answered.unwrap().0, StatusCode::UNAUTHORIZED);
+	}
+	assert_eq!(answer(&state, &issuer).await.0, StatusCode::UNAUTHORIZED);
 }

@@ -1,0 +1,170 @@
+{
+	"schema_version": 1,
+	"diagram_type": "architecture",
+	"meta": {
+		"title": "zapp's parts",
+		"locale": "en",
+		"output": "zapp.html",
+		"quality_profile": "showcase",
+		"legend": {
+			"mode": "hidden"
+		}
+	},
+	"layout": {
+		"mode": "grid"
+	},
+	"components": [
+		{
+			"id": "client",
+			"type": "frontend",
+			"icon": "server",
+			"label": "Client",
+			"sublabel": "e.g. Account Discovery",
+			"row": 0,
+			"col": 0
+		},
+		{
+			"id": "http",
+			"type": "backend",
+			"icon": "gateway",
+			"label": "HTTP API",
+			"sublabel": "At most 32 at once",
+			"row": 0,
+			"col": 1
+		},
+		{
+			"id": "issuance",
+			"type": "backend",
+			"icon": "flag",
+			"label": "Issuance",
+			"sublabel": "Who gets what",
+			"row": 0,
+			"col": 2
+		},
+		{
+			"id": "discovery",
+			"type": "security",
+			"icon": "lock",
+			"label": "Token check",
+			"sublabel": "Signature, audience, time",
+			"row": 0,
+			"col": 3
+		},
+		{
+			"id": "issuer",
+			"type": "external",
+			"icon": "server",
+			"label": "The client's issuer",
+			"sublabel": "Publishes its keys",
+			"row": 0,
+			"col": 4
+		},
+		{
+			"id": "provisioning",
+			"type": "backend",
+			"icon": "tool",
+			"label": "Provisioning",
+			"sublabel": "Accounts and projects",
+			"row": 1,
+			"col": 2
+		},
+		{
+			"id": "zitadel-client",
+			"type": "backend",
+			"icon": "key",
+			"label": "Zitadel client",
+			"sublabel": "Signs in with a key",
+			"row": 1,
+			"col": 3
+		},
+		{
+			"id": "gc",
+			"type": "backend",
+			"icon": "doc",
+			"label": "Garbage collection",
+			"sublabel": "Who stopped renewing",
+			"row": 1,
+			"col": 1
+		},
+		{
+			"id": "zitadel",
+			"type": "security",
+			"icon": "key",
+			"label": "Zitadel",
+			"sublabel": "Next to zapp",
+			"row": 1,
+			"col": 4
+		}
+	],
+	"boundaries": [
+		{
+			"kind": "region",
+			"label": "zapp",
+			"wraps": [
+				"http",
+				"issuance",
+				"discovery",
+				"provisioning",
+				"zitadel-client",
+				"gc"
+			],
+			"id": "zapp"
+		}
+	],
+	"connections": [
+		{
+			"id": "client--http",
+			"from": "client",
+			"to": "http",
+			"label": "Token",
+			"variant": "emphasis"
+		},
+		{
+			"id": "http--issuance",
+			"from": "http",
+			"to": "issuance",
+			"label": "Issue",
+			"variant": "emphasis"
+		},
+		{
+			"id": "issuance--discovery",
+			"from": "issuance",
+			"to": "discovery",
+			"label": "Verify",
+			"variant": "security"
+		},
+		{
+			"id": "discovery--issuer",
+			"from": "discovery",
+			"to": "issuer",
+			"label": "Read keys"
+		},
+		{
+			"id": "issuance--provisioning",
+			"from": "issuance",
+			"to": "provisioning",
+			"label": "Provision",
+			"variant": "emphasis"
+		},
+		{
+			"id": "provisioning--zitadel-client",
+			"from": "provisioning",
+			"to": "zitadel-client",
+			"label": "Change",
+			"variant": "emphasis"
+		},
+		{
+			"id": "gc--provisioning",
+			"from": "gc",
+			"to": "provisioning",
+			"label": "Collect"
+		},
+		{
+			"id": "zitadel-client--zitadel",
+			"from": "zitadel-client",
+			"to": "zitadel",
+			"label": "API",
+			"variant": "emphasis"
+		}
+	]
+}

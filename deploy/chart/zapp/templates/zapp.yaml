@@ -17,15 +17,6 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 {{- $_ := required "config.gc.hard is required when config.gc is set" .hard }}
 {{- $_ := set $config "gc" . }}
 {{- end }}
-{{- range .Values.grants }}
-{{- $_ := required "grants[].pattern is required" .pattern }}
-{{- /* Empty values stay: zapp refuses them, while a missing subject lets everyone in. */}}
-{{- range $key, $_ := . }}
-{{- if not (has $key (list "pattern" "duration" "instance_roles" "subject")) }}
-{{- fail (printf "grants[] has unknown key %q: allowed are pattern, duration, instance_roles, subject" $key) }}
-{{- end }}
-{{- end }}
-{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -45,6 +36,7 @@ metadata:
   labels:
     {{- include "zapp.labels" . | nindent 4 }}
 spec:
+  # One: garbage collection waits for the renewals of its own process only.
   replicas: 1
   selector:
     matchLabels:
@@ -61,6 +53,10 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       automountServiceAccountToken: false
+      # The only pod: leave a dead node after 30 seconds, not Kubernetes' 300.
+      tolerations:
+        - {key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 30}
+        - {key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
@@ -94,6 +90,11 @@ spec:
             httpGet:
               path: /healthz
               port: http
+          # zapp stops accepting at SIGTERM: give the Gateway time to stop
+          # sending here first.
+          lifecycle:
+            preStop:
+              sleep: {seconds: 5}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -7,7 +7,7 @@
 # Regenerate with `nix run .#filegen-activate`.
 
 allowMissingFormatter = false
-excludes = ["deploy/chart/*/templates/*", "*.lock", "*.patch", "package-lock.json", "go.mod", "go.sum", ".gitattributes", ".gitignore", ".gitmodules", ".hgignore", ".svnignore", "LICENSE", ".github/workflows/check-pre-commit-hooks.yml", ".github/workflows/rust-image.yml", ".github/workflows/tests.yml", ".pre-commit-config.yaml", "rustfmt.toml", ".editorconfig", ".gitattributes", ".github/build-image.nix", ".github/workflows/check-pre-commit-hooks.yml.license", ".github/workflows/rust-image.yml.license", ".github/workflows/tests.yml.license", ".prettierrc.yaml", ".taplo.toml", "treefmt.toml"]
+excludes = ["deploy/chart/*/templates/*", "*.lock", "*.patch", "package-lock.json", "go.mod", "go.sum", ".gitattributes", ".gitignore", ".gitmodules", ".hgignore", ".svnignore", "LICENSE", ".github/workflows/check-pre-commit-hooks.yml", ".github/workflows/release.yml", ".github/workflows/rust-image.yml", ".github/workflows/tests.yml", ".pre-commit-config.yaml", "rustfmt.toml", ".editorconfig", ".gitattributes", ".github/build-image.nix", ".github/workflows/check-pre-commit-hooks.yml.license", ".github/workflows/release.yml.license", ".github/workflows/rust-image.yml.license", ".github/workflows/tests.yml.license", ".prettierrc.yaml", ".taplo.toml", "treefmt.toml"]
 walk = "git"
 
 [formatter.nixfmt]

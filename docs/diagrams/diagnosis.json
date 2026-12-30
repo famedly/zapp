@@ -1,0 +1,37 @@
+{
+	"modules": {
+		"groups": {
+			"http": ["src/adapters/http.rs"],
+			"issuance": [
+				"src/domain/issuance.rs",
+				"src/domain/claims.rs",
+				"src/domain/grants.rs",
+				"src/domain/pattern.rs",
+				"src/domain/ports.rs",
+				"src/domain/duration.rs"
+			],
+			"provisioning": ["src/domain/provisioning.rs"],
+			"gc": ["src/domain/gc.rs"],
+			"discovery": ["src/adapters/discovery.rs"],
+			"zitadel-client": ["src/adapters/zitadel.rs"],
+			"config": ["src/config.rs"],
+			"main": ["src/main.rs"],
+			"tests": ["src/tests/**"],
+			"http-client": ["src/adapters/mod.rs"]
+		}
+	},
+	"boundaries": {
+		"layers": {
+			"domain": ["src/domain/**"],
+			"adapters": ["src/adapters/**"],
+			"config": ["src/config.rs"]
+		},
+		"rules": [
+			{
+				"from": "domain",
+				"disallow": ["adapters", "config"],
+				"reason": "What the domain needs from outside is a trait in src/domain/ports.rs"
+			}
+		]
+	}
+}

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
@@ -332,4 +332,30 @@ async fn project_in_other_case_is_refused() {
 
 	let error = provision(zitadel).await.unwrap_err();
 	assert!(error.is::<NameTaken>(), "{error:#}");
+}
+
+#[tokio::test]
+async fn a_stop_waits_for_an_account_that_is_being_made() {
+	let (zitadel, calls) = stub(|call, _| match call {
+		"POST /management/v1/users/machine" => ok(json!({"userId": "10"})),
+		"POST /management/v1/projects" => ok(json!({"id": "5"})),
+		"POST /management/v1/users/10/pats" => ok(json!({"token": "secret"})),
+		_ => ok(json!({})),
+	})
+	.await;
+	let provisioner = Arc::new(Provisioner::new(Box::new(zitadel)));
+	// Its client is gone: nobody waits for the task.
+	let task = tokio::spawn({
+		let provisioner = provisioner.clone();
+		async move {
+			let hour = Duration::from_secs(3600);
+			provisioner.provision("1", NAME, ISSUER, hour, &[], CredentialType::Pat).await
+		}
+	});
+	while calls.lock().unwrap().is_empty() {
+		tokio::task::yield_now().await;
+	}
+	provisioner.finish().await;
+	assert!(paths(&calls).contains(&"POST /management/v1/users/10/pats".to_string()));
+	task.await.unwrap().unwrap();
 }

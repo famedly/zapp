@@ -35,7 +35,22 @@ render "$chart" image.tag=
 rendered 'image.tag is required' || fail "image: a checkout without one is not refused"
 
 # a grant cannot lose its subject unnoticed: that would let every workload in
-render "$chart" 'grants[0].subjct=x'
-rendered 'unknown key "subjct"' || fail "grants: an unknown key is not refused"
 render "$chart" 'grants[0].subject='
 rendered '"subject": ""' || fail "grants: an empty subject does not reach zapp, which refuses it"
+
+# a mistyped value is refused, not ignored; Helm's versions word it differently
+for typo in 'grants[0].subjects=x' replicas=2 config.audiences=x config.gc.softly=1h image.pullPolicy=Always trust.configmap.name=x; do
+	render "$chart" "$typo"
+	grep -qi additional "$tmp/out" || fail "values: $typo is not refused"
+done
+
+# neither is what zapp or the network must not get: http, and spans zapp refuses
+for wrong in zitadel.url=http://auth.example.com 'grants[0].pattern=http://a.example' config.defaultDuration=7days 'grants[0].duration=1h 30m'; do
+	render "$chart" "$wrong"
+	grep -qi 'pattern' "$tmp/out" && ! rendered 'kind: Deployment' || fail "values: $wrong is not refused"
+done
+
+# the only pod: a new one is ready before it stops, and it leaves a dead node
+render "$chart" image.tag=x
+[ "$(yq -N 'select(.kind == "Deployment") | .spec.template.spec.containers[0].lifecycle.preStop.sleep.seconds' "$tmp/out")" = 5 ] || fail "deployment: stops before the Gateway knows"
+[ "$(yq -N -o=json -I=0 'select(.kind == "Deployment") | .spec.template.spec.tolerations | map([.key, .effect, .tolerationSeconds])' "$tmp/out")" = '[["node.kubernetes.io/not-ready","NoExecute",30],["node.kubernetes.io/unreachable","NoExecute",30]]' ] || fail "deployment: stays on a dead node"
