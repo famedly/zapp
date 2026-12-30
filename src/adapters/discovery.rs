@@ -48,10 +48,7 @@ const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 
 impl DomainVerifier {
 	pub fn new(config: &VerificationConfig) -> anyhow::Result<Self> {
-		let http = http_client()
-			.timeout(Duration::from_secs(config.timeout_secs))
-			.redirect(reqwest::redirect::Policy::none())
-			.build()?;
+		let http = http_client().timeout(Duration::from_secs(config.timeout_secs)).build()?;
 		Ok(Self { http, audience: config.audience.clone() })
 	}
 

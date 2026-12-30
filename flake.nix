@@ -49,6 +49,7 @@
           devshells.standards.packages = [
             pkgs.cargo-nextest
             pkgs.kubernetes-helm
+            pkgs.yq-go
           ]
           # macOS links with the host's compiler.
           ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.stdenv.cc;
@@ -68,6 +69,10 @@
               };
             };
           };
+
+          # A version tag gets a release, with its section of CHANGELOG.md and the
+          # image's SBOMs.
+          famedly.standards.release.enable = true;
 
           # What deny.toml forbids stays out of Cargo.lock.
           prek-pre-commit = {

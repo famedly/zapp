@@ -64,7 +64,7 @@ jobs:
     needs:
       - build
     permissions:
-      contents: read
+      contents: write
       id-token: write
     runs-on: ubuntu-latest
     steps:
@@ -360,6 +360,138 @@ jobs:
           	"docker://$IMAGE@$(cat digests/list)" \
           	"docker://$IMAGE:$TAG"
         shell: nix shell --inputs-from . nixpkgs#skopeo --command bash -e {0}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        if: startsWith(github.ref, 'refs/tags/')
+        name: Attach the documents to the release
+        run: |
+          # Another workflow publishes the release for this tag, and no
+          # `needs` reaches across workflows. It takes seconds where this job
+          # takes minutes, so waiting is precaution rather than expectation.
+          for _ in $(seq 15); do
+          	gh release view "$TAG" >/dev/null 2>&1 && break
+          	sleep 2
+          done
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+          	# A release holds one asset per file name, and a repository can
+          	# publish more than one image for a tag — a second project, or a
+          	# server image beside a web one. Named after the image they
+          	# describe, they cannot replace each other, which would leave a
+          	# document that reads as though it covered both.
+          	mkdir -p assets
+
+          	for sbom in sboms/*.cdx.json; do
+          		cp "$sbom" "assets/zapp-$(basename "$sbom")"
+          	done
+
+          	gh release upload "$TAG" assets/*.cdx.json --clobber
+          else
+          	# The images are pushed and signed by the time this runs, and the
+          	# documents are attached to them. Worth saying, not worth failing.
+          	echo "::warning::No release for $TAG, so its SBOM is only in the registry and this run"
+          fi
+      - env:
+          DT_KEY: ${{ secrets.dependency_track_api_key }}
+          DT_URL: ${{ vars.DEPENDENCY_TRACK_URL }}
+          IMAGE: ${{ github.event_name == 'pull_request' && 'registry.famedly.net/zapp' || 'registry.famedly.net/zapp' }}/zapp
+          TAG: ${{ github.ref_name }}
+        if: startsWith(github.ref, 'refs/tags/') && vars.DEPENDENCY_TRACK_URL != ''
+        name: Tell the tracker what this version holds
+        run: |-
+          # An address typed into a settings page tends to end in a slash,
+          # and every request below would carry that doubled.
+          DT_URL="${DT_URL%/}"
+
+          api() {
+          	local method="$1" path="$2"
+          	shift 2
+
+          	curl -sS --fail-with-body -X "$method" \
+          		-H "X-Api-Key: $DT_KEY" -H 'Content-Type: application/json' \
+          		"$DT_URL/api/$path" "$@"
+          }
+
+          # A collection project holds no components of its own and sums up
+          # its children instead. Asking for one that is already there
+          # answers 409, which is the ordinary case from the second release
+          # onwards, so it is read back by name either way.
+          collection() {
+          	local name="$1" logic="$2" parent="${3-}"
+
+          	api PUT v1/project --data "$(
+          		jq -cn --arg name "$name" --arg logic "$logic" --arg parent "$parent" \
+          			'{name: $name, collectionLogic: $logic}
+          			 | if $parent == "" then . else .parent = {uuid: $parent} end'
+          	)" >/dev/null 2>&1 || true
+
+          	api GET v1/project/lookup -G --data-urlencode "name=$name" | jq -r .uuid
+          }
+
+          # Carry over what was already decided about the version this one
+          # follows. There is no other way to inherit it, and without this
+          # every release starts its triage from nothing.
+          track() {
+          	local name="$1" parent="$2" sbom="$3" previous uuid version
+
+          	# The name travels in the path here, so it is encoded for one. A
+          	# first release has no version before it, and the answer to that
+          	# is a sentence rather than a document.
+          	previous="$(api GET "v1/project/latest/$(jq -rn --arg name "$name" '$name | @uri')" \
+          		2>/dev/null || true)"
+          	uuid="$(printf '%s' "$previous" | jq -r '.uuid // empty' 2>/dev/null || true)"
+          	version="$(printf '%s' "$previous" | jq -r '.version // empty' 2>/dev/null || true)"
+
+          	# A rerun's latest is this tag already. Cloning it into itself
+          	# is a conflict, and would skip the upload that refreshes the
+          	# documents.
+          	if [ -n "$uuid" ] && [ "$version" != "$TAG" ]; then
+          		# Everything a person could have put there by hand. The
+          		# access list comes along because a clone without it is one
+          		# nobody can see, should this instance ever restrict who may
+          		# read what.
+          		api POST "v2/projects/$uuid/clone" --data "$(
+          			jq -cn --arg version "$TAG" \
+          				'{version: $version, version_is_latest: true,
+          				  includes: ["ACL", "COMPONENTS", "FINDINGS",
+          				             "FINDINGS_AUDIT_HISTORY",
+          				             "POLICY_VIOLATIONS",
+          				             "POLICY_VIOLATIONS_AUDIT_HISTORY",
+          				             "TAGS"]}'
+          		)" >/dev/null
+          	fi
+
+          	curl -sS --fail-with-body -X POST -H "X-Api-Key: $DT_KEY" \
+          		-F "projectName=$name" -F "projectVersion=$TAG" \
+          		-F autoCreate=true -F "parentUUID=$parent" -F isLatest=true \
+          		-F "bom=@$sbom" "$DT_URL/api/v1/bom" >/dev/null
+          }
+
+          # Which registry an artefact came from is written in the document
+          # itself, so what is left to name here is the short thing a
+          # reader can hold in their head: the product at the top, its
+          # images under that, and a line of its own for each platform. A
+          # platform image is a separate artefact holding different bytes,
+          # so each keeps a history of its own, and of one name only a
+          # single version can be the current one.
+          product="${IMAGE##*/}"
+
+          top="$(collection "$product" AGGREGATE_DIRECT_CHILDREN)"
+          images="$(collection "$product-image" AGGREGATE_DIRECT_CHILDREN "$top")"
+
+          track "$product-amd64" \
+          	"$(collection "$product-amd64" AGGREGATE_LATEST_VERSION_CHILDREN "$images")" \
+          	sboms/image-amd64.cdx.json
+
+          track "$product-arm64" \
+          	"$(collection "$product-arm64" AGGREGATE_LATEST_VERSION_CHILDREN "$images")" \
+          	sboms/image-arm64.cdx.json
+
+          track "$product-source" \
+          	"$(collection "$product-source" AGGREGATE_LATEST_VERSION_CHILDREN "$top")" \
+          	sboms/source.cdx.json
+        shell: nix shell --inputs-from . nixpkgs#curl nixpkgs#jq --command bash -e {0}
       - env:
           IMAGE: registry.famedly.net/zapp/zapp
         name: Tag the image with its commit

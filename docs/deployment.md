@@ -26,9 +26,8 @@ calls, e.g. `https://k8s.data-1.hcloud.famedly.dev/zapp/`: set the same in
 
 `<commit>` is the first 7 characters of the built commit's hash. For a pull
 request that is GitHub's merge commit, not the branch head: take the chart
-version from the summary of the workflow run. For a release, set the version in
-`Cargo.toml` and `Chart.yaml`, then push the tag `vX.Y.Z`; nothing is published
-when they differ.
+version from the summary of the workflow run. How to make a release is in
+[Development](development.md#a-release).
 
 `.github/workflows/rust-image.yml` builds the image for amd64 and arm64 from the
 flake's package, signs it and attaches an SBOM; it pushes with its own GitHub
@@ -40,4 +39,15 @@ same commit: leave `image.tag` unset.
 `deploy/chart/zapp` renders `zapp.json` from its values and runs zapp with it.
 [`values.yaml`](../deploy/chart/zapp/values.yaml) documents every value.
 
-On `SIGTERM` zapp finishes the requests it is working on, then stops.
+The chart refuses a value it does not know, an `http://` URL or pattern, and a
+time span zapp could not read.
+
+It runs one pod, since [garbage collection](how-it-works.md#garbage-collection)
+needs a single zapp:
+
+| When                 | What happens                                                                                                     |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| an update            | the new pod is ready before the old one stops; the old one takes requests for 5 more seconds (Kubernetes 1.30)   |
+| `SIGTERM`            | zapp finishes its requests, and the account it is making or collecting even if its client is gone, then it stops |
+| the node dies        | the pod leaves it after 30 seconds                                                                               |
+| more than 32 at once | `503`, before the token is read: more would not fit into the memory limit                                        |

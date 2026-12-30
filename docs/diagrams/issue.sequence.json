@@ -1,0 +1,154 @@
+{
+	"schema_version": 1,
+	"diagram_type": "sequence",
+	"meta": {
+		"title": "From a token to a credential",
+		"locale": "en",
+		"output": "issue.html",
+		"quality_profile": "showcase",
+		"legend": {
+			"mode": "hidden"
+		}
+	},
+	"participants": [
+		{
+			"id": "client",
+			"type": "frontend",
+			"label": "Client",
+			"sublabel": "A workload"
+		},
+		{
+			"id": "zapp",
+			"type": "backend",
+			"label": "zapp",
+			"sublabel": "Behind the Gateway"
+		},
+		{
+			"id": "issuer",
+			"type": "external",
+			"label": "Issuer",
+			"sublabel": "The client's cluster"
+		},
+		{
+			"id": "zitadel",
+			"type": "security",
+			"label": "Zitadel",
+			"sublabel": "Next to zapp"
+		}
+	],
+	"segments": [
+		{
+			"from": 160,
+			"to": 262,
+			"label": "Ask"
+		},
+		{
+			"from": 274,
+			"to": 408,
+			"label": "Verify"
+		},
+		{
+			"from": 420,
+			"to": 570,
+			"label": "Provision"
+		},
+		{
+			"from": 582,
+			"to": 660,
+			"label": "Answer"
+		}
+	],
+	"messages": [
+		{
+			"id": "ask",
+			"from": "client",
+			"to": "zapp",
+			"y": 190,
+			"label": "Its own token",
+			"variant": "emphasis",
+			"note": "No grant for its issuer: 403, and nobody is asked"
+		},
+		{
+			"id": "discovery",
+			"from": "zapp",
+			"to": "issuer",
+			"y": 304,
+			"label": "Discovery document?",
+			"variant": "security"
+		},
+		{
+			"id": "jwks",
+			"from": "zapp",
+			"to": "issuer",
+			"y": 334,
+			"label": "Keys?",
+			"variant": "security"
+		},
+		{
+			"id": "keys",
+			"from": "issuer",
+			"to": "zapp",
+			"y": 364,
+			"label": "Public keys",
+			"variant": "return",
+			"note": "Wrong signature, audience or time: 401"
+		},
+		{
+			"id": "account",
+			"from": "zapp",
+			"to": "zitadel",
+			"y": 450,
+			"label": "Service account",
+			"variant": "emphasis"
+		},
+		{
+			"id": "project",
+			"from": "zapp",
+			"to": "zitadel",
+			"y": 480,
+			"label": "Project, owned by it",
+			"variant": "emphasis"
+		},
+		{
+			"id": "credential",
+			"from": "zapp",
+			"to": "zitadel",
+			"y": 510,
+			"label": "Token or key",
+			"variant": "emphasis"
+		},
+		{
+			"id": "issued",
+			"from": "zitadel",
+			"to": "zapp",
+			"y": 540,
+			"label": "Credential",
+			"variant": "return"
+		},
+		{
+			"id": "answer",
+			"from": "zapp",
+			"to": "client",
+			"y": 620,
+			"label": "Credential, valid for hours",
+			"variant": "return"
+		}
+	],
+	"activations": [
+		{
+			"participant": "zapp",
+			"from": 190,
+			"to": 620
+		},
+		{
+			"participant": "issuer",
+			"from": 304,
+			"to": 364
+		},
+		{
+			"participant": "zitadel",
+			"from": 450,
+			"to": 540
+		}
+	]
+}

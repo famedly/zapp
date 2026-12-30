@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Famedly GmbH (info@famedly.com)
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+name: Picture
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  picture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Draw
+        run: docs/diagrams/build.sh
+
+      - name: Are the committed pictures the drawn ones?
+        run: git diff --exit-code --stat docs/images

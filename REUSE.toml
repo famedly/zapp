@@ -12,6 +12,8 @@ path = [
   "Cargo.lock",
   "flake.lock",
   "renovate.json",
-  # Exported from docs/diagrams/gen.py.
-  "docs/images/*.png",
+  "deploy/chart/zapp/values.schema.json",
+  "docs/diagrams/*.json",
+  # Drawn by docs/diagrams/build.sh.
+  "docs/images/*.svg",
 ]

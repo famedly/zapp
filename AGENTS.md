@@ -38,6 +38,11 @@ famedly/engineering-standards (`nix run .#filegen-activate`).
 - **Production patterns are `https://`.** `http://` and `*://` exist for local
   tests.
 
+- **At most 32 requests at once** (`REQUESTS_AT_ONCE`): more do not fit into the
+  chart's memory limit, and anybody can send them.
+- **Never log a token or a credential**, and shorten what an unverified token
+  claims.
+
 ## Structure
 
 - `src/domain` does not import `src/adapters` or `src/config.rs`; what it needs
@@ -50,3 +55,6 @@ famedly/engineering-standards (`nix run .#filegen-activate`).
 
 - Comments explain the why in one line.
 - Docs are for people: short sentences, tables, one place per fact.
+- A changed neighbour, part or limit changes the pictures in the same pull
+  request (`docs/development.md`, "The pictures").
+- What changes for operators or clients goes into `CHANGELOG.md`.

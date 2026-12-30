@@ -15,6 +15,8 @@ use axum::{
 	routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tracing::warn;
 use url::Url;
 
 use crate::domain::{
@@ -36,10 +38,16 @@ pub const SERVER_ID: &str = concat!(
 	")",
 );
 
+/// More at once would not fit into the chart's memory limit. A client comes
+/// back once in hours.
+pub const REQUESTS_AT_ONCE: usize = 32;
+
 pub struct AppState {
 	pub issuance: Issuance,
 	/// Base URL of the Zitadel instance the credentials are valid for.
 	pub zitadel_url: Url,
+	/// One for each request under way.
+	pub slots: Semaphore,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -93,6 +101,7 @@ struct ErrorResponse {
 }
 
 enum ApiError {
+	Busy,
 	BadQuery(QueryRejection),
 	MissingBearer,
 	Refused(Refusal),
@@ -101,6 +110,11 @@ enum ApiError {
 impl IntoResponse for ApiError {
 	fn into_response(self) -> Response {
 		let (status, error, message) = match self {
+			ApiError::Busy => (
+				StatusCode::SERVICE_UNAVAILABLE,
+				"busy",
+				"too many requests at once; try again in a moment".to_string(),
+			),
 			ApiError::BadQuery(e) => (
 				StatusCode::BAD_REQUEST,
 				"invalid_query",
@@ -132,17 +146,17 @@ impl IntoResponse for ApiError {
 				"issuer_not_entitled",
 				format!("issuer {issuer} does not match any configured pattern"),
 			),
-			ApiError::Refused(Refusal::WrongSubject(issuer)) => (
+			ApiError::Refused(Refusal::WrongSubject { issuer, .. }) => (
 				StatusCode::FORBIDDEN,
 				"issuer_not_entitled",
 				format!("issuer {issuer} is entitled for another subject only"),
 			),
-			ApiError::Refused(Refusal::NameTaken) => (
+			ApiError::Refused(Refusal::NameTaken(_)) => (
 				StatusCode::CONFLICT,
 				"name_taken",
 				"this issuer's service account or project name is held by another account; an operator has to resolve it".to_string(),
 			),
-			ApiError::Refused(Refusal::Zitadel) => (
+			ApiError::Refused(Refusal::Zitadel(_)) => (
 				StatusCode::BAD_GATEWAY,
 				"zitadel_error",
 				"failed to provision service account and project in Zitadel".to_string(),
@@ -157,6 +171,10 @@ async fn issue_credentials(
 	query: Result<Query<CredentialsQuery>, QueryRejection>,
 	headers: HeaderMap,
 ) -> Result<Json<CredentialsResponse>, ApiError> {
+	let _slot = state.slots.try_acquire().map_err(|_| {
+		warn!(reason = "too many at once", "credential refused");
+		ApiError::Busy
+	})?;
 	let Query(CredentialsQuery { credential_type }) = query.map_err(ApiError::BadQuery)?;
 	let token = bearer_token(&headers).ok_or(ApiError::MissingBearer)?;
 	let issued = state.issuance.issue(token, credential_type).await.map_err(ApiError::Refused)?;

@@ -7,7 +7,13 @@ use std::sync::{
 	atomic::{AtomicU32, Ordering},
 };
 
-use axum::{Json, Router, body::Bytes, http::HeaderMap, routing::post};
+use axum::{
+	Json, Router,
+	body::Bytes,
+	http::{HeaderMap, StatusCode},
+	response::Redirect,
+	routing::{delete, post},
+};
 use base64::{Engine as _, prelude::*};
 use serde_json::{Value, json};
 use url::form_urlencoded;
@@ -107,4 +113,34 @@ async fn bearers(expires_in: u32) -> Vec<String> {
 async fn access_token_is_renewed_before_it_expires() {
 	assert_eq!(bearers(43_199).await, ["Bearer t0"; 3]);
 	assert_eq!(bearers(0).await, ["Bearer t1", "Bearer t2", "Bearer t3"]);
+}
+
+#[tokio::test]
+async fn a_refused_access_token_is_replaced() {
+	let issued = Arc::new(AtomicU32::new(0));
+	let token = move || async move {
+		let number = issued.fetch_add(1, Ordering::Relaxed);
+		Json(json!({"access_token": format!("t{number}"), "expires_in": 43_199}))
+	};
+	// As after Zitadel was set up anew.
+	let router = Router::new().route("/oauth/v2/token", post(token)).fallback(
+		|headers: HeaderMap| async move {
+			let first = headers["authorization"] == "Bearer t0";
+			(if first { StatusCode::UNAUTHORIZED } else { StatusCode::OK }, Json(json!({})))
+		},
+	);
+	let zitadel = connect(router).await;
+	zitadel.delete_user("10").await.unwrap_err();
+	zitadel.delete_user("10").await.unwrap();
+}
+
+/// The access token and the signed assertion are for Zitadel alone.
+#[tokio::test]
+async fn redirects_are_not_followed() {
+	let token = json!({"access_token": "t", "expires_in": 43_199});
+	let router = Router::new()
+		.route("/oauth/v2/token", post(|| async { Json(token) }))
+		.route("/elsewhere", delete(|| async { Json(json!({})) }))
+		.fallback(|| async { Redirect::temporary("/elsewhere") });
+	connect(router).await.delete_user("10").await.unwrap_err();
 }

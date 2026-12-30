@@ -1,0 +1,147 @@
+{
+	"$schema": "http://json-schema.org/draft-07/schema#",
+	"description": "Refuses a mistyped value, which Helm would ignore, and what zapp would refuse only once it runs.",
+	"type": "object",
+	"additionalProperties": false,
+	"properties": {
+		"global": {},
+		"image": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"repository": {
+					"type": "string"
+				},
+				"tag": {
+					"type": "string"
+				}
+			}
+		},
+		"imagePullSecrets": {
+			"type": "array"
+		},
+		"zitadel": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"url": {
+					"type": "string",
+					"pattern": "^(https://|$)"
+				},
+				"keySecret": {
+					"$ref": "#/definitions/key"
+				}
+			}
+		},
+		"organization": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"configMap": {
+					"$ref": "#/definitions/key"
+				}
+			}
+		},
+		"config": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"audience": {
+					"type": "string"
+				},
+				"defaultDuration": {
+					"$ref": "#/definitions/span"
+				},
+				"gc": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"interval": {
+							"$ref": "#/definitions/span"
+						},
+						"soft": {
+							"$ref": "#/definitions/span"
+						},
+						"hard": {
+							"$ref": "#/definitions/span"
+						}
+					}
+				}
+			}
+		},
+		"grants": {
+			"type": "array",
+			"items": {
+				"type": "object",
+				"additionalProperties": false,
+				"properties": {
+					"pattern": {
+						"type": "string",
+						"pattern": "^https://"
+					},
+					"duration": {
+						"$ref": "#/definitions/span"
+					},
+					"instance_roles": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						}
+					},
+					"subject": {
+						"type": "string"
+					}
+				},
+				"required": ["pattern"]
+			}
+		},
+		"trust": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"configMap": {
+					"$ref": "#/definitions/key"
+				}
+			}
+		},
+		"httpRoute": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"enabled": {
+					"type": "boolean"
+				},
+				"host": {
+					"type": "string"
+				},
+				"path": {
+					"type": "string"
+				},
+				"parentRefs": {
+					"type": "array"
+				}
+			}
+		},
+		"resources": {
+			"type": "object"
+		}
+	},
+	"definitions": {
+		"key": {
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"key": {
+					"type": "string"
+				}
+			}
+		},
+		"span": {
+			"type": "string",
+			"pattern": "^[0-9]+[smhd]$"
+		}
+	}
+}

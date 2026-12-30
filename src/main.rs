@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+mod adapters;
 mod config;
 #[cfg(test)]
 mod tests;
@@ -18,29 +19,19 @@ mod domain {
 	pub mod provisioning;
 }
 
-/// How zapp talks to the outside.
-mod adapters {
-	pub mod discovery;
-	pub mod http;
-	pub mod zitadel;
-
-	pub fn http_client() -> reqwest::ClientBuilder {
-		// Fails only when it is installed already.
-		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-		reqwest::Client::builder()
-	}
-}
-
 use std::sync::Arc;
 
 use anyhow::Context;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::{
+	signal::unix::{SignalKind, signal},
+	sync::Semaphore,
+};
 use tracing::info;
 
 use crate::{
 	adapters::{
 		discovery::DomainVerifier,
-		http::{self, AppState},
+		http::{self, AppState, REQUESTS_AT_ONCE},
 		zitadel::ZitadelClient,
 	},
 	config::Config,
@@ -75,9 +66,10 @@ async fn main() -> anyhow::Result<()> {
 				account_prefix_http: config.zitadel.account_prefix_http,
 			},
 			verifier: Box::new(DomainVerifier::new(&config.verification)?),
-			provisioner,
+			provisioner: provisioner.clone(),
 		},
 		zitadel_url: config.zitadel.url,
+		slots: Semaphore::new(REQUESTS_AT_ONCE),
 	});
 
 	let listener = tokio::net::TcpListener::bind(&config.listen)
@@ -91,5 +83,6 @@ async fn main() -> anyhow::Result<()> {
 			sigterm.recv().await;
 		})
 		.await?;
+	provisioner.finish().await;
 	Ok(())
 }

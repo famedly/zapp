@@ -12,25 +12,10 @@ a **project**, makes the account the **project owner**, and returns a credential
 for it. With that the client manages its project (applications, roles, grants,
 ...) through the Zitadel API on its own.
 
-```
-client                         zapp                        client's issuer       Zitadel
-  |  POST /v1/credentials        |                                |                |
-  |  Bearer <self-issued JWT> -> |                                |                |
-  |                              | match issuer against grants    |                |
-  |                              | check aud                      |                |
-  |                              | GET {iss}/.well-known/         |                |
-  |                              |   openid-configuration ------> |                |
-  |                              | GET <jwks_uri> --------------> |                |
-  |                              | check signature, exp, aud, iss |                |
-  |                              | check sub against the grant    |                |
-  |                              | create service account (409: adopt) ----------> |
-  |                              | create project (409: adopt) ------------------> |
-  |                              | add PROJECT_OWNER member ---------------------> |
-  |                              | create personal access token or key ----------> |
-  |  { username, project_id,     |                                |                |
-  |    secret | key,             |                                |                |
-  |    expires_at } <----------- |                                |                |
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/issue-dark.svg">
+  <img src="images/issue-light.svg" alt="The client sends zapp its own token. Without a grant for its issuer it gets a 403 and nobody is asked. zapp reads the issuer's discovery document and its public keys; a wrong signature, audience or time is a 401. Then zapp creates or finds the service account and the project it owns in Zitadel, makes a token or key, and gives it to the client.">
+</picture>
 
 ## Verification
 
@@ -109,6 +94,7 @@ Errors are JSON, `{"error": "<code>", "message": "..."}`:
 | `403`  | `issuer_not_entitled` | no grant matches the issuer, or its grant is for another `sub`                      |
 | `409`  | `name_taken`          | someone else holds the issuer's account or project name, see [below](#provisioning) |
 | `502`  | `zitadel_error`       | Zitadel is unreachable or refused                                                   |
+| `503`  | `busy`                | 32 requests are under way already; try again in a moment                            |
 
 To renew, call the endpoint again. zapp keeps the service account, the project
 and everything in it, and issues a new credential. Earlier ones work until they
