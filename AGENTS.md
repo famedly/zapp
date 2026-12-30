@@ -32,6 +32,7 @@ famedly/engineering-standards (`nix run .#filegen-activate`).
   zapp.
 - **`instance_roles` only on grants for an exact `https://` issuer and one
   `subject`.** They reach across every organisation.
+- **No OpenSSL**: TLS is rustls (`deny.toml`).
 - **The binary carries its commit** (`build.rs`, `GIT_COMMIT_HASH`) for the AGPL
   source link: builds outside git pass it in.
 - **Production patterns are `https://`.** `http://` and `*://` exist for local

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::domain::{claims::TokenClaims, pattern::pattern_matches};
+use crate::domain::{claims::TokenClaims, duration, pattern::pattern_matches};
 
 /// A statically configured grant: issuers matching `pattern` are entitled to
 /// a service account and project in the given Zitadel organisation.
@@ -22,11 +22,13 @@ pub struct Grant {
 	/// testing.
 	pub pattern: String,
 	/// ID of the Zitadel organisation in which the service account and
-	/// project for matching issuers are created.
+	/// project for matching issuers are created. If left out, the one zapp was
+	/// started with.
+	#[serde(default)]
 	pub org_id: String,
 	/// Credential lifetime, e.g. "12h"; falls back to
 	/// `zitadel.default_duration` when unset.
-	#[serde(default, with = "humantime_serde::option")]
+	#[serde(default, deserialize_with = "duration::optional")]
 	pub duration: Option<Duration>,
 	/// Roles the service account additionally holds on the whole Zitadel
 	/// instance, e.g. `["IAM_OWNER_VIEWER"]` for a client that must read

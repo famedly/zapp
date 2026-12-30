@@ -7,6 +7,7 @@
 mod gc;
 mod http;
 mod provisioning;
+mod zitadel;
 
 use std::sync::{Arc, Mutex};
 
@@ -48,6 +49,11 @@ pub async fn stub(
 			}
 		},
 	);
+	(connect(router).await, calls)
+}
+
+/// A client authenticated against the Zitadel `router` serves.
+pub async fn connect(router: Router) -> ZitadelClient {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = listener.local_addr().unwrap();
 	tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -65,7 +71,7 @@ pub async fn stub(
 			.unwrap();
 	let client = ZitadelClient::new(&config).await;
 	std::fs::remove_file(key_file).unwrap();
-	(client.unwrap(), calls)
+	client.unwrap()
 }
 
 pub fn ok(body: Value) -> (StatusCode, Value) {

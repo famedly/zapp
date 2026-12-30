@@ -9,11 +9,55 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 ## Running it
 
 ```sh
-zapp [path/to/zapp.toml]    # defaults to ./zapp.toml
+zapp [path/to/zapp.json]    # defaults to ./zapp.json
 ```
 
-[`zapp.example.toml`](../zapp.example.toml) shows all options. zapp refuses to
-start on an unknown key.
+The file is JSON. zapp refuses to start on an unknown key. Every key but
+`account_prefix_http`:
+
+```json
+{
+	"listen": "[::1]:8080",
+	"zitadel": {
+		"url": "https://auth.example.com",
+		"key_file": "/run/secrets/zapp-key.json",
+		"account_prefix_https": "zapp/",
+		"default_duration": "24h"
+	},
+	"verification": {
+		"audience": "https://zapp.example.com",
+		"timeout_secs": 10
+	},
+	"gc": { "interval": "10m", "soft": "24h", "hard": "36h" },
+	"grants": [
+		{
+			"pattern": "https://central.example.com/k8s",
+			"org_id": "123456789012345678",
+			"duration": "12h",
+			"subject": "system:serviceaccount:ad:account-discovery",
+			"instance_roles": ["IAM_OWNER_VIEWER"]
+		},
+		{
+			"pattern": "https://*.example.com/**",
+			"org_id": "123456789012345678"
+		}
+	]
+}
+```
+
+| Key                         | What                                                                                      | Default          |
+| --------------------------- | ----------------------------------------------------------------------------------------- | ---------------- |
+| `listen`                    | address to listen on                                                                      | `127.0.0.1:8080` |
+| `zitadel.url`               | base URL of the Zitadel instance                                                          | required         |
+| `zitadel.key_file`          | see below                                                                                 | required         |
+| `zitadel.account_prefix_*`  | see [names](#service-account-and-project-names)                                           |                  |
+| `zitadel.default_duration`  | how long a credential is valid when its grant does not say                                | `24h`            |
+| `verification.audience`     | see [Audience](#audience)                                                                 | required         |
+| `verification.timeout_secs` | seconds to wait for an issuer's discovery document or keys                                | `10`             |
+| `gc`                        | see [garbage collection](how-it-works.md#garbage-collection); `interval` between two runs | off; `10m`       |
+| `grants`                    | see [Grants](#grants)                                                                     | required         |
+
+A time span is a whole number and one unit: `90s`, `30m`, `12h`, `7d`.
 
 zapp signs in to Zitadel as a service user, with the private key JSON file in
 `zitadel.key_file`. That service user needs one of these roles:
@@ -34,16 +78,16 @@ another.
 
 ## Grants
 
-`[[grants]]` is an ordered list. The first grant whose pattern matches the
-issuer decides.
+`grants` is an ordered list. The first grant whose pattern matches the issuer
+decides.
 
-| Key              | What                                                                                           |
-| ---------------- | ---------------------------------------------------------------------------------------------- |
-| `pattern`        | the issuers it is for, see [Patterns](#patterns)                                               |
-| `org_id`         | the Zitadel organisation for the service account and project                                   |
-| `duration`       | how long a credential is valid, e.g. `"12h"`; default: `zitadel.default_duration`              |
-| `subject`        | the only `sub` the token may carry; without it, every workload of the issuer gets this account |
-| `instance_roles` | roles on the whole Zitadel instance, e.g. `["IAM_OWNER_VIEWER"]`                               |
+| Key              | What                                                                                                          |
+| ---------------- | ------------------------------------------------------------------------------------------------------------- |
+| `pattern`        | the issuers it is for, see [Patterns](#patterns)                                                              |
+| `org_id`         | the Zitadel organisation for the service account and project; default: the environment variable `ZAPP_ORG_ID` |
+| `duration`       | how long a credential is valid, e.g. `"12h"`; default: `zitadel.default_duration`                             |
+| `subject`        | the only `sub` the token may carry; without it, every workload of the issuer gets this account                |
+| `instance_roles` | roles on the whole Zitadel instance, e.g. `["IAM_OWNER_VIEWER"]`                                              |
 
 A token with another `sub` gets `403`; later grants are not tried. zapp refuses
 to start when an earlier grant matches the issuer of an exact pattern with a
@@ -81,10 +125,10 @@ whose proof of ownership can be spoofed on the network. They also need
 The service account and its project have the same name: the issuer URL with a
 prefix instead of `<scheme>://`.
 
-| Issuer                           | Prefix                                             | Name                            |
-| -------------------------------- | -------------------------------------------------- | ------------------------------- |
-| `https://app.famedly.dev/k8s/c1` | `account_prefix_https = "zapp/"`, the default      | `zapp/app.famedly.dev/k8s/c1`   |
-| `http://localhost:39231/`        | `account_prefix_http = "zapp-insecure/"`, optional | `zapp-insecure/localhost:39231` |
+| Issuer                           | Prefix                                                 | Name                            |
+| -------------------------------- | ------------------------------------------------------ | ------------------------------- |
+| `https://app.famedly.dev/k8s/c1` | `account_prefix_https`, `zapp/` by default             | `zapp/app.famedly.dev/k8s/c1`   |
+| `http://localhost:39231/`        | `account_prefix_http`, here `zapp-insecure/`; optional | `zapp-insecure/localhost:39231` |
 
 - Neither prefix may start with the other: only the prefix tells the schemes
   apart.

@@ -31,7 +31,7 @@ organization:
     name: ""
     key: ZITADEL_ORG_ID
 
-# zapp.toml (docs/configuration.md).
+# zapp.json (docs/configuration.md).
 config:
   # Required: the audience the clients' tokens must carry, unique to this
   # zapp, e.g. https://auth.famedly.dev/zapp/, letter for letter.
@@ -43,7 +43,7 @@ config:
   gc: {}
 
 # Grants, first match wins: {pattern, duration?, instance_roles?, subject?},
-# keys as in zapp.toml, https:// patterns only. instance_roles need an exact
+# keys as in zapp.json, https:// patterns only. instance_roles need an exact
 # pattern and a subject.
 grants: []
 
@@ -65,10 +65,6 @@ httpRoute:
     - name: public
       namespace: gateway
       sectionName: https
-
-# Image of the init container that fills in the organisation ID; any image
-# with sh and sed.
-renderImage: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 
 resources:
   requests:

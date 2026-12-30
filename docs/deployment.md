@@ -37,7 +37,7 @@ same commit: leave `image.tag` unset.
 
 ## The chart
 
-`deploy/chart/zapp` renders `zapp.toml` from its values and runs zapp with it.
+`deploy/chart/zapp` renders `zapp.json` from its values and runs zapp with it.
 [`values.yaml`](../deploy/chart/zapp/values.yaml) documents every value.
 
 On `SIGTERM` zapp finishes the requests it is working on, then stops.

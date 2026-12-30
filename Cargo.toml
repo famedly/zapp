@@ -13,23 +13,19 @@ version = "0.1.0"
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
-axum = "0.8.9"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
-famedly-zitadel-rust-client = "0.16.1"
-futures = "0.3"
-humantime = "2"
-humantime-serde = "1"
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
-reqwest = "0.13.4"
-reqwest-middleware = { version = "0.5", features = ["json"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls-no-provider"] }
+# reqwest takes its crypto from here; its own default brings QUIC along.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-toml = "0.9"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "tracing-log"] }
 url = { version = "2", features = ["serde"] }
 
 [dev-dependencies]
