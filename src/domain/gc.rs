@@ -12,6 +12,7 @@ use time::OffsetDateTime;
 use tracing::{info, warn};
 
 use crate::domain::{
+	duration,
 	ports::UserState,
 	provisioning::{ManagedAccount, Provisioner, creator_project_ids},
 };
@@ -23,15 +24,15 @@ use crate::domain::{
 #[serde(deny_unknown_fields)]
 pub struct GcConfig {
 	/// How often to run a collection pass, e.g. "10m".
-	#[serde(default = "default_gc_interval", with = "humantime_serde")]
+	#[serde(default = "default_gc_interval", deserialize_with = "duration::deserialize")]
 	pub interval: Duration,
 	/// Age after which a service account and its projects are deactivated,
 	/// e.g. "24h". A renewal reactivates them.
-	#[serde(with = "humantime_serde")]
+	#[serde(deserialize_with = "duration::deserialize")]
 	pub soft: Duration,
 	/// Age after which a service account's projects and then the account
 	/// itself are deleted, e.g. "36h". Must not be shorter than `soft`.
-	#[serde(with = "humantime_serde")]
+	#[serde(deserialize_with = "duration::deserialize")]
 	pub hard: Duration,
 }
 

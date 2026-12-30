@@ -10,7 +10,14 @@
     # is merged.
     famedly-engineering-standards.url = "github:famedly/engineering-standards/nz/rust-image";
 
-    nixpkgs.follows = "famedly-engineering-standards/nixpkgs";
+    # Inputs of our own, which the standards follow: Renovate does not update
+    # what is locked over there.
+    nixpkgs.url = "https://channels.nixos.org/nixos-26.11/nixexprs.tar.zst";
+    famedly-engineering-standards.inputs.nixpkgs.follows = "nixpkgs";
+    rust-overlay.url = "github:oxalica/rust-overlay";
+    rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
+    famedly-engineering-standards.inputs.rust-overlay.follows = "rust-overlay";
+
     flake-parts.follows = "famedly-engineering-standards/flake-parts";
   };
 
@@ -60,6 +67,37 @@
                 releaseRegistry = "registry.famedly.net/zapp";
               };
             };
+          };
+
+          # What deny.toml forbids stays out of Cargo.lock.
+          prek-pre-commit = {
+            package.runtimePkgs = [ pkgs.cargo-deny ];
+
+            workspaces.".".repos = [
+              {
+                repo = "local";
+
+                hooks = [
+                  {
+                    id = "cargo-deny";
+                    name = "cargo-deny";
+                    description = "Keep OpenSSL and foreign sources out of the dependencies";
+
+                    entry = "cargo-deny";
+                    args = [
+                      "--locked"
+                      "check"
+                      "bans"
+                      "sources"
+                    ];
+                    pass_filenames = false;
+
+                    language = "system";
+                    files.glob = "{Cargo.toml,Cargo.lock,deny.toml}";
+                  }
+                ];
+              }
+            ];
           };
 
           # This repository's line is `next` (main follows famedly/zapp#1):

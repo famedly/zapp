@@ -12,6 +12,7 @@ use jsonwebtoken::{AlgorithmFamily, DecodingKey, Validation, jwk::JwkSet};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
+	adapters::http_client,
 	config::VerificationConfig,
 	domain::{
 		claims::{TokenClaims, VerifyError},
@@ -47,7 +48,7 @@ const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 
 impl DomainVerifier {
 	pub fn new(config: &VerificationConfig) -> anyhow::Result<Self> {
-		let http = reqwest::Client::builder()
+		let http = http_client()
 			.timeout(Duration::from_secs(config.timeout_secs))
 			.redirect(reqwest::redirect::Policy::none())
 			.build()?;

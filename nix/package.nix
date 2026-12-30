@@ -16,6 +16,8 @@
             ../Cargo.lock
             ../build.rs
             ../src
+            # A test loads the documented configuration.
+            ../docs/configuration.md
           ];
         };
 
@@ -27,8 +29,9 @@
           export AWS_LC_SYS_USE_SYSTEM=0
         '';
 
-        # The tests run in .github/workflows/tests.yml, not in the image build.
-        doCheck = false;
+        # The tests also run on the binary that ships. TLS wants certificates to
+        # trust.
+        env.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
 
         # ensure that the flake is always built from a clean tree, so
         # the binary contains the correct commit hash to fulfill AGPL requirements

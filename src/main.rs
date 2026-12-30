@@ -9,6 +9,7 @@ mod tests;
 /// The rules: who gets what, and what becomes of it.
 mod domain {
 	pub mod claims;
+	pub mod duration;
 	pub mod gc;
 	pub mod grants;
 	pub mod issuance;
@@ -22,6 +23,12 @@ mod adapters {
 	pub mod discovery;
 	pub mod http;
 	pub mod zitadel;
+
+	pub fn http_client() -> reqwest::ClientBuilder {
+		// Fails only when it is installed already.
+		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+		reqwest::Client::builder()
+	}
 }
 
 use std::sync::Arc;
@@ -42,14 +49,9 @@ use crate::{
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-	tracing_subscriber::fmt()
-		.with_env_filter(
-			tracing_subscriber::EnvFilter::try_from_default_env()
-				.unwrap_or_else(|_| "warn,zapp=info".into()),
-		)
-		.init();
+	tracing_subscriber::fmt().init();
 
-	let config_path = std::env::args().nth(1).unwrap_or_else(|| "zapp.toml".to_string());
+	let config_path = std::env::args().nth(1).unwrap_or_else(|| "zapp.json".to_string());
 	let config = Config::load(&config_path)?;
 
 	let zitadel = ZitadelClient::new(&config.zitadel).await?;
@@ -58,10 +60,8 @@ async fn main() -> anyhow::Result<()> {
 	if let Some(gc) = config.gc.clone() {
 		let org_ids = config.grants.iter().map(|grant| grant.org_id.clone()).collect();
 		info!(
-			"garbage collection every {}: deactivate after {}, delete after {}",
-			humantime::format_duration(gc.interval),
-			humantime::format_duration(gc.soft),
-			humantime::format_duration(gc.hard)
+			"garbage collection every {:?}: deactivate after {:?}, delete after {:?}",
+			gc.interval, gc.soft, gc.hard
 		);
 		tokio::spawn(gc::run(gc, org_ids, provisioner.clone()));
 	}

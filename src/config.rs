@@ -9,10 +9,15 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::domain::{
+	duration,
 	gc::GcConfig,
 	grants::Grant,
 	pattern::{pattern_matches, validate_pattern},
 };
+
+/// The organisation for grants without `org_id`: the chart knows it only from a
+/// ConfigMap.
+const ORG_ID_VARIABLE: &str = "ZAPP_ORG_ID";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +53,7 @@ pub struct ZitadelConfig {
 	pub account_prefix_http: Option<String>,
 	/// Default lifetime of the credential (personal access token or machine
 	/// key) issued for a service account, e.g. "24h" or "30m".
-	#[serde(default = "default_duration", with = "humantime_serde")]
+	#[serde(default = "default_duration", deserialize_with = "duration::deserialize")]
 	pub default_duration: Duration,
 }
 
@@ -78,13 +83,15 @@ impl Config {
 	pub fn load(path: &str) -> anyhow::Result<Self> {
 		let raw =
 			std::fs::read_to_string(path).with_context(|| format!("reading config {path}"))?;
-		let config: Config = toml::from_str(&raw).with_context(|| format!("parsing {path}"))?;
-		config.validated()
+		let config: Config =
+			serde_json::from_str(&raw).with_context(|| format!("parsing {path}"))?;
+		config.validated(&std::env::var(ORG_ID_VARIABLE).unwrap_or_default())
 	}
 
-	fn validated(mut self) -> anyhow::Result<Self> {
+	/// `org_id` is for the grants without one.
+	fn validated(mut self, org_id: &str) -> anyhow::Result<Self> {
 		if self.grants.is_empty() {
-			anyhow::bail!("no [[grants]] configured; nothing could ever be issued");
+			anyhow::bail!("no grants configured; nothing could ever be issued");
 		}
 		// The Zitadel client resolves API paths relative to the base URL,
 		// so it must denote a directory.
@@ -118,11 +125,14 @@ impl Config {
 				.unwrap_or_default();
 			if gc.soft < longest_credential {
 				anyhow::bail!(
-					"gc.soft ({}) is shorter than the longest credential lifetime ({}): accounts would be deactivated while their credentials are still valid",
-					humantime::format_duration(gc.soft),
-					humantime::format_duration(longest_credential)
+					"gc.soft ({:?}) is shorter than the longest credential lifetime ({:?}): accounts would be deactivated while their credentials are still valid",
+					gc.soft,
+					longest_credential
 				);
 			}
+		}
+		for grant in self.grants.iter_mut().filter(|grant| grant.org_id.is_empty()) {
+			grant.org_id = org_id.to_string();
 		}
 		for (index, grant) in self.grants.iter().enumerate() {
 			if let Err(reason) = validate_pattern(&grant.pattern) {
@@ -140,7 +150,7 @@ impl Config {
 			}
 			if grant.org_id.is_empty() || !grant.org_id.chars().all(|c| c.is_ascii_digit()) {
 				anyhow::bail!(
-					"grant pattern {:?} has invalid org_id {:?}: Zitadel organisation IDs are numeric",
+					"grant pattern {:?} has invalid org_id {:?}: Zitadel organisation IDs are numeric; without one, {ORG_ID_VARIABLE} counts",
 					grant.pattern,
 					grant.org_id
 				);
@@ -237,36 +247,46 @@ fn default_timeout_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+	use serde_json::{Value, json};
+
 	use super::*;
 
-	fn parse(toml: &str) -> anyhow::Result<Config> {
-		toml::from_str::<Config>(toml)?.validated()
+	fn parse(config: Value) -> anyhow::Result<Config> {
+		serde_json::from_value::<Config>(config)?.validated("")
 	}
 
-	const MINIMAL: &str = r#"
-[zitadel]
-url = "https://auth.example.com"
-key_file = "/run/secrets/zapp-key.json"
-
-[verification]
-audience = "https://zapp.example.com"
-
-[[grants]]
-pattern = "https://trusted.example.com/k8s"
-org_id = "123456789012345678"
-"#;
-
-	/// MINIMAL with `key = value` added to its [zitadel] section.
-	fn with_zitadel(key_value: &str) -> String {
-		MINIMAL.replace(
-			"key_file = \"/run/secrets/zapp-key.json\"",
-			&format!("key_file = \"/run/secrets/zapp-key.json\"\n{key_value}"),
-		)
+	fn minimal() -> Value {
+		json!({
+			"zitadel": {
+				"url": "https://auth.example.com",
+				"key_file": "/run/secrets/zapp-key.json",
+			},
+			"verification": { "audience": "https://zapp.example.com" },
+			"grants": [
+				{ "pattern": "https://trusted.example.com/k8s", "org_id": "123456789012345678" },
+			],
+		})
 	}
+
+	/// The minimal configuration with `value` at each JSON pointer; its parent
+	/// must exist.
+	fn with<const N: usize>(changes: [(&str, Value); N]) -> Value {
+		let mut config = minimal();
+		for (pointer, value) in changes {
+			let (parent, key) = pointer.rsplit_once('/').unwrap();
+			match config.pointer_mut(parent).unwrap() {
+				Value::Array(items) => items.insert(key.parse().unwrap(), value),
+				object => object[key] = value,
+			}
+		}
+		config
+	}
+
+	const HTTP_PREFIX: (&str, &str) = ("/zitadel/account_prefix_http", "zapp-insecure/");
 
 	#[test]
 	fn accepts_minimal_config() {
-		let config = parse(MINIMAL).expect("valid config");
+		let config = parse(minimal()).expect("valid config");
 		assert_eq!(config.listen, "127.0.0.1:8080");
 		assert_eq!(config.zitadel.url.as_str(), "https://auth.example.com/");
 		assert_eq!(config.zitadel.account_prefix_https, "zapp/");
@@ -277,102 +297,124 @@ org_id = "123456789012345678"
 	}
 
 	#[test]
-	fn parses_humantime_durations() {
-		let toml = with_zitadel("default_duration = \"30m\"") + "duration = \"12h\"\n";
-		let config = parse(&toml).expect("valid config");
+	fn reads_durations() {
+		let config = parse(with([
+			("/zitadel/default_duration", json!("30m")),
+			("/grants/0/duration", json!("12h")),
+		]))
+		.expect("valid config");
 		assert_eq!(config.zitadel.default_duration, Duration::from_secs(30 * 60));
 		assert_eq!(config.grants[0].duration, Some(Duration::from_secs(12 * 60 * 60)));
 
-		assert!(parse(&(MINIMAL.to_string() + "duration = \"0s\"\n")).is_err());
+		for duration in [json!("0s"), json!("soon"), json!(3600), json!(null)] {
+			assert!(parse(with([("/grants/0/duration", duration.clone())])).is_err(), "{duration}");
+		}
 	}
 
 	#[test]
 	fn normalizes_url_to_directory() {
-		let toml = MINIMAL.replace("https://auth.example.com", "https://example.com/zitadel");
-		let config = parse(&toml).expect("valid config");
+		let config = parse(with([("/zitadel/url", json!("https://example.com/zitadel"))]))
+			.expect("valid config");
 		assert_eq!(config.zitadel.url.as_str(), "https://example.com/zitadel/");
 	}
 
 	#[test]
 	fn rejects_non_numeric_org_id() {
-		let toml = MINIMAL.replace("123456789012345678", "my-org");
-		assert!(parse(&toml).is_err());
+		assert!(parse(with([("/grants/0/org_id", json!("my-org"))])).is_err());
+	}
+
+	#[test]
+	fn grants_without_org_id_take_the_one_zapp_was_started_with() {
+		let mut config = with([("/grants/1", json!({ "pattern": "https://other.example.com" }))]);
+		let validated = |config: &Value, org_id: &str| {
+			serde_json::from_value::<Config>(config.clone()).unwrap().validated(org_id)
+		};
+		let grants = validated(&config, "42").expect("valid config").grants;
+		assert_eq!([&grants[0].org_id, &grants[1].org_id], ["123456789012345678", "42"]);
+
+		config["grants"][0].as_object_mut().unwrap().remove("org_id");
+		for org_id in ["", "my-org"] {
+			let error = validated(&config, org_id).unwrap_err().to_string();
+			assert!(error.contains("ZAPP_ORG_ID"), "{error}");
+		}
 	}
 
 	#[test]
 	fn http_grants_require_http_prefix() {
-		let without_prefix = MINIMAL.replace("https://trusted", "http://trusted");
-		assert!(parse(&without_prefix).is_err());
-		let with_prefix = with_zitadel("account_prefix_http = \"zapp-insecure/\"")
-			.replace("https://trusted", "http://trusted");
-		assert!(parse(&with_prefix).is_ok());
+		let http = ("/grants/0/pattern", json!("http://trusted.example.com/k8s"));
+		assert!(parse(with([http.clone()])).is_err());
+		assert!(parse(with([http, (HTTP_PREFIX.0, json!(HTTP_PREFIX.1))])).is_ok());
 	}
 
 	#[test]
 	fn prefixes_must_not_start_with_one_another() {
-		assert!(parse(&with_zitadel("account_prefix_http = \"zapp/\"")).is_err());
+		let prefixes = |http: &str, https: &str| {
+			parse(with([
+				("/zitadel/account_prefix_http", json!(http)),
+				("/zitadel/account_prefix_https", json!(https)),
+			]))
+		};
+		assert!(prefixes("zapp/", "zapp/").is_err());
 		// http://central.x and https://test-central.x would share a name.
-		assert!(parse(&with_zitadel("account_prefix_http = \"zapp/test-\"")).is_err());
-		let reversed = "account_prefix_http = \"zapp-\"\naccount_prefix_https = \"zapp-s/\"";
-		assert!(parse(&with_zitadel(reversed)).is_err());
-		assert!(parse(&with_zitadel("account_prefix_http = \"zapp-insecure/\"")).is_ok());
+		assert!(prefixes("zapp/test-", "zapp/").is_err());
+		assert!(prefixes("zapp-", "zapp-s/").is_err());
+		assert!(prefixes("zapp-insecure/", "zapp/").is_ok());
 	}
 
 	#[test]
 	fn grants_are_required() {
-		assert!(parse(MINIMAL.split("[[grants]]").next().unwrap()).is_err());
+		assert!(parse(with([("/grants", json!([]))])).is_err());
+		let mut without = minimal();
+		without.as_object_mut().unwrap().remove("grants");
+		assert!(parse(without).is_err());
 	}
 
 	#[test]
 	fn audience_is_required() {
-		let without = MINIMAL.replace("audience = \"https://zapp.example.com\"", "");
-		let error = parse(&without).unwrap_err().to_string();
+		let error = parse(with([("/verification", json!({}))])).unwrap_err().to_string();
 		assert!(error.contains("unique to this zapp instance"), "{error}");
 	}
 
 	#[test]
 	fn rejects_zero_timeout() {
-		let toml = MINIMAL.replace(
-			"audience = \"https://zapp.example.com\"",
-			"audience = \"https://zapp.example.com\"\ntimeout_secs = 0",
-		);
-		assert!(parse(&toml).is_err());
-		assert!(parse(&toml.replace("timeout_secs = 0", "timeout_secs = 1")).is_ok());
+		assert!(parse(with([("/verification/timeout_secs", json!(0))])).is_err());
+		assert!(parse(with([("/verification/timeout_secs", json!(1))])).is_ok());
 	}
 
 	#[test]
 	fn rejects_unknown_keys() {
-		for (known, unknown) in [
-			("[verification]", "[garbage_collection]\n[verification]"),
-			("key_file =", "prefix = \"x/\"\nkey_file ="),
-			("audience =", "audiences = [\"x\"]\naudience ="),
-			("org_id =", "lifetime = \"1h\"\norg_id ="),
+		for unknown in [
+			"/garbage_collection",
+			"/zitadel/prefix",
+			"/verification/audiences",
+			"/grants/0/lifetime",
 		] {
-			assert!(parse(&MINIMAL.replace(known, unknown)).is_err(), "{unknown}");
+			assert!(parse(with([(unknown, json!("x"))])).is_err(), "{unknown}");
 		}
-		let gc = format!("{MINIMAL}\n[gc]\nsoft = \"24h\"\nhard = \"36h\"\n");
-		assert!(parse(&gc).is_ok());
-		assert!(parse(&format!("{gc}sotf = \"1h\"\n")).is_err());
+		let gc = json!({ "soft": "24h", "hard": "36h" });
+		assert!(parse(with([("/gc", gc.clone())])).is_ok());
+		assert!(parse(with([("/gc", gc), ("/gc/sotf", json!("1h"))])).is_err());
 	}
 
 	#[test]
-	fn example_config_is_valid() {
-		parse(include_str!("../zapp.example.toml")).expect("example config is valid");
+	fn documented_example_is_valid() {
+		let docs = include_str!("../docs/configuration.md");
+		let example = docs.split("```json\n").nth(1).unwrap().split("```").next().unwrap();
+		parse(serde_json::from_str(example).unwrap()).expect("example config is valid");
 	}
 
 	#[test]
 	fn rejects_bad_prefixes() {
 		for prefix in ["", "za pp", "za@pp"] {
-			let toml = with_zitadel(&format!("account_prefix_https = \"{prefix}\""));
-			assert!(parse(&toml).is_err(), "prefix {prefix:?} should be rejected");
+			let config = with([("/zitadel/account_prefix_https", json!(prefix))]);
+			assert!(parse(config).is_err(), "prefix {prefix:?} should be rejected");
 		}
 	}
 
 	#[test]
 	fn gc_thresholds() {
-		let gc = |soft: &str, hard: &str| {
-			parse(&format!("{MINIMAL}\n[gc]\nsoft = \"{soft}\"\nhard = \"{hard}\"\n"))
-		};
+		let gc =
+			|soft: &str, hard: &str| parse(with([("/gc", json!({ "soft": soft, "hard": hard }))]));
 		let config = gc("24h", "36h").expect("valid config");
 		let gc_config = config.gc.expect("gc configured");
 		assert_eq!(gc_config.interval, Duration::from_secs(600));
@@ -381,59 +423,65 @@ org_id = "123456789012345678"
 
 		assert!(gc("36h", "24h").is_err(), "hard shorter than soft");
 		assert!(gc("12h", "36h").is_err(), "soft shorter than default_duration");
-		let zero_interval =
-			format!("{MINIMAL}\n[gc]\ninterval = \"0s\"\nsoft = \"24h\"\nhard = \"36h\"\n");
-		assert!(parse(&zero_interval).is_err());
-		assert!(parse(MINIMAL).expect("valid config").gc.is_none());
+		let zero_interval = json!({ "interval": "0s", "soft": "24h", "hard": "36h" });
+		assert!(parse(with([("/gc", zero_interval)])).is_err());
+		assert!(parse(minimal()).expect("valid config").gc.is_none());
 
 		// Only lifetimes a grant actually hands out count.
-		let short = format!("{MINIMAL}duration = \"1h\"\n\n[gc]\nsoft = \"2h\"\nhard = \"3h\"\n");
-		assert!(parse(&short).is_ok());
+		let short = with([
+			("/grants/0/duration", json!("1h")),
+			("/gc", json!({ "soft": "2h", "hard": "3h" })),
+		]);
+		assert!(parse(short).is_ok());
 	}
 
 	#[test]
 	fn instance_roles_require_an_exact_https_issuer_and_subject() {
-		const ROLES: &str =
-			"instance_roles = [\"IAM_OWNER_VIEWER\"]\nsubject = \"system:serviceaccount:ad:ad\"\n";
-		let config = parse(&(MINIMAL.to_string() + ROLES)).expect("valid config");
+		let roles = ("/grants/0/instance_roles", json!(["IAM_OWNER_VIEWER"]));
+		let subject = ("/grants/0/subject", json!("system:serviceaccount:ad:ad"));
+		let config = parse(with([roles.clone(), subject.clone()])).expect("valid config");
 		assert_eq!(config.grants[0].instance_roles, ["IAM_OWNER_VIEWER"]);
 		assert_eq!(config.grants[0].subject.as_deref(), Some("system:serviceaccount:ad:ad"));
-		assert!(parse(MINIMAL).expect("valid config").grants[0].instance_roles.is_empty());
+		assert!(parse(minimal()).expect("valid config").grants[0].instance_roles.is_empty());
 
-		let wildcard =
-			MINIMAL.replace("https://trusted.example.com/k8s", "https://*.example.com/k8s") + ROLES;
-		assert!(parse(&wildcard).is_err(), "wildcard pattern with instance roles");
-		let http = with_zitadel("account_prefix_http = \"zapp-insecure/\"")
-			.replace("https://trusted", "http://trusted")
-			+ ROLES;
-		assert!(parse(&http).is_err(), "http pattern with instance roles");
-		let unpinned = MINIMAL.to_string() + "instance_roles = [\"IAM_OWNER_VIEWER\"]\n";
-		assert!(parse(&unpinned).is_err(), "instance roles without subject");
-		assert!(parse(&(MINIMAL.to_string() + "subject = \"\"\n")).is_err(), "empty subject");
+		for pattern in ["https://*.example.com/k8s", "http://trusted.example.com/k8s"] {
+			let config = with([
+				("/grants/0/pattern", json!(pattern)),
+				(HTTP_PREFIX.0, json!(HTTP_PREFIX.1)),
+				roles.clone(),
+				subject.clone(),
+			]);
+			let error = parse(config).unwrap_err().to_string();
+			assert!(error.contains("only allowed for an exact https:// issuer"), "{error}");
+		}
+		assert!(parse(with([roles])).is_err(), "instance roles without subject");
+		assert!(parse(with([("/grants/0/subject", json!(""))])).is_err(), "empty subject");
 		for role in ["", "iam_owner", "IAM OWNER"] {
-			let toml =
-				MINIMAL.to_string() + &format!("instance_roles = [\"{role}\"]\nsubject = \"s\"\n");
-			assert!(parse(&toml).is_err(), "role {role:?} should be rejected");
+			let config = with([("/grants/0/instance_roles", json!([role])), subject.clone()]);
+			assert!(parse(config).is_err(), "role {role:?} should be rejected");
 		}
 	}
 
 	#[test]
 	fn grant_with_subject_must_not_be_shadowed() {
-		const WILDCARD: &str =
-			"\n[[grants]]\npattern = \"https://**.example.com/**\"\norg_id = \"1\"\n";
-		for roles in ["", "instance_roles = [\"IAM_OWNER_VIEWER\"]\n"] {
-			let pinned = format!("{MINIMAL}{roles}subject = \"system:serviceaccount:ad:ad\"\n");
-			assert!(parse(&(pinned.clone() + WILDCARD)).is_ok());
-			let (head, grant) = pinned.split_at(pinned.find("[[grants]]").unwrap());
-			assert!(parse(&format!("{head}{WILDCARD}\n{grant}")).is_err());
+		let wildcard = json!({ "pattern": "https://**.example.com/**", "org_id": "1" });
+		for roles in [json!([]), json!(["IAM_OWNER_VIEWER"])] {
+			let at = |index: &str| {
+				parse(with([
+					("/grants/0/instance_roles", roles.clone()),
+					("/grants/0/subject", json!("system:serviceaccount:ad:ad")),
+					(index, wildcard.clone()),
+				]))
+			};
+			assert!(at("/grants/1").is_ok());
+			assert!(at("/grants/0").is_err());
 		}
 	}
 
 	#[test]
 	fn rejects_partial_or_invalid_patterns() {
-		let bare = MINIMAL.replace("https://trusted.example.com/k8s", "trusted.example.com");
-		assert!(parse(&bare).is_err());
-		let invalid = MINIMAL.replace("https://trusted.example.com/k8s", "https://a**.example.com");
-		assert!(parse(&invalid).is_err());
+		for pattern in ["trusted.example.com", "https://a**.example.com"] {
+			assert!(parse(with([("/grants/0/pattern", json!(pattern))])).is_err(), "{pattern}");
+		}
 	}
 }

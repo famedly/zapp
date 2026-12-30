@@ -6,7 +6,26 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 {{- $c := .Values.config }}
 {{- $z := .Values.zitadel }}
 {{- $t := .Values.trust.configMap }}
-# zapp.toml; the init container replaces __ORG_ID__ with the organisation's ID.
+{{- $zitadel := dict
+  "url" (required "zitadel.url is required: Zitadel's public URL" $z.url)
+  "key_file" "/var/run/secrets/zitadel/key.json"
+  "default_duration" $c.defaultDuration }}
+{{- $audience := required "config.audience is required: a value unique to this zapp instance, e.g. its public URL" $c.audience }}
+{{- $config := dict "listen" "[::]:8080" "zitadel" $zitadel "verification" (dict "audience" $audience) "grants" .Values.grants }}
+{{- with $c.gc }}
+{{- $_ := required "config.gc.soft is required when config.gc is set" .soft }}
+{{- $_ := required "config.gc.hard is required when config.gc is set" .hard }}
+{{- $_ := set $config "gc" . }}
+{{- end }}
+{{- range .Values.grants }}
+{{- $_ := required "grants[].pattern is required" .pattern }}
+{{- /* Empty values stay: zapp refuses them, while a missing subject lets everyone in. */}}
+{{- range $key, $_ := . }}
+{{- if not (has $key (list "pattern" "duration" "instance_roles" "subject")) }}
+{{- fail (printf "grants[] has unknown key %q: allowed are pattern, duration, instance_roles, subject" $key) }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -15,38 +34,8 @@ metadata:
   labels:
     {{- include "zapp.labels" . | nindent 4 }}
 data:
-  zapp.toml: |
-    listen = "[::]:8080"
-
-    [zitadel]
-    url = {{ required "zitadel.url is required: Zitadel's public URL" $z.url | toJson }}
-    key_file = "/var/run/secrets/zitadel/key.json"
-    default_duration = {{ $c.defaultDuration | toJson }}
-
-    [verification]
-    audience = {{ required "config.audience is required: a value unique to this zapp instance, e.g. its public URL" $c.audience | toJson }}
-    {{- with $c.gc }}
-
-    [gc]
-    {{- with .interval }}
-    interval = {{ . | toJson }}
-    {{- end }}
-    soft = {{ required "config.gc.soft is required when config.gc is set" .soft | toJson }}
-    hard = {{ required "config.gc.hard is required when config.gc is set" .hard | toJson }}
-    {{- end }}
-    {{- range .Values.grants }}
-
-    [[grants]]
-    pattern = {{ required "grants[].pattern is required" .pattern | toJson }}
-    org_id = "__ORG_ID__"
-    {{- /* Empty values too: zapp refuses them, while a missing subject lets everyone in. */}}
-    {{- range $key, $value := omit . "pattern" }}
-    {{- if not (has $key (list "duration" "instance_roles" "subject")) }}
-    {{- fail (printf "grants[] has unknown key %q: allowed are pattern, duration, instance_roles, subject" $key) }}
-    {{- end }}
-    {{ $key }} = {{ $value | toJson }}
-    {{- end }}
-    {{- end }}
+  zapp.json: |
+    {{- toPrettyJson $config | nindent 4 }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -78,40 +67,22 @@ spec:
         runAsGroup: 65534
         seccompProfile:
           type: RuntimeDefault
-      initContainers:
-        # The organisation's ID; the pod waits until the ConfigMap exists.
-        - name: render-config
-          image: {{ .Values.renderImage | quote }}
-          command:
-            - sh
-            - -c
-            - sed "s|__ORG_ID__|$ORG_ID|g" /etc/zapp/template/zapp.toml > /etc/zapp/config/zapp.toml
-          env:
-            - name: ORG_ID
-              valueFrom:
-                configMapKeyRef:
-                  name: {{ required "organization.configMap.name is required: the ConfigMap with the organisation's ID" .Values.organization.configMap.name }}
-                  key: {{ .Values.organization.configMap.key }}
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          volumeMounts:
-            - name: template
-              mountPath: /etc/zapp/template
-            - name: config
-              mountPath: /etc/zapp/config
       containers:
         - name: zapp
           image: {{ printf "%s:%s" .Values.image.repository (include "zapp.tag" .) | quote }}
           # Appended to the image's entrypoint, the binary.
-          args: ["/etc/zapp/config/zapp.toml"]
-          {{- if $t.name }}
+          args: ["/etc/zapp/config/zapp.json"]
           env:
+            # The pod waits until the ConfigMap exists.
+            - name: ZAPP_ORG_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ required "organization.configMap.name is required: the ConfigMap with the organisation's ID" .Values.organization.configMap.name }}
+                  key: {{ .Values.organization.configMap.key }}
+            {{- if $t.name }}
             - name: SSL_CERT_FILE
               value: /etc/zapp/trust/ca.crt
-          {{- end }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 8080
@@ -143,12 +114,9 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
-        - name: template
+        - name: config
           configMap:
             name: {{ $name }}
-        - name: config
-          emptyDir:
-            medium: Memory
         - name: zitadel-key
           secret:
             secretName: {{ required "zitadel.keySecret.name is required: the Secret with zapp's Zitadel key" $z.keySecret.name }}

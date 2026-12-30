@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Famedly GmbH (info@famedly.com)
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# TLS is rustls.
+[bans]
+deny = ["native-tls", "openssl", "openssl-sys"]
+multiple-versions = "allow"
+
+[sources]
+unknown-git = "deny"
+unknown-registry = "deny"

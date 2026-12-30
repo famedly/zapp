@@ -294,6 +294,23 @@ mod tests {
 		assert!(matches!(parse_claims("not-a-jwt"), Err(VerifyError::MalformedToken(_))));
 	}
 
+	/// Anyone can send this. serde_json before 1.0.157 overflowed the stack on
+	/// it, which ends the process (RUSTSEC-2026-0650).
+	#[test]
+	fn rejects_a_header_nested_without_end() {
+		let mut nested = "1".to_string();
+		for _ in 0..40 {
+			let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+				.replace('\\', "\\u005c")
+				.replace('"', "\\u0022");
+			nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+		}
+		let header = URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"RS256","x":{nested}}}"#));
+		let payload = URL_SAFE_NO_PAD.encode(r#"{"iss":"https://app.famedly.dev"}"#);
+		let token = format!("{header}.{payload}.signature");
+		assert!(matches!(parse_claims(&token), Err(VerifyError::MalformedToken(_))));
+	}
+
 	#[test]
 	fn discovery_url_strips_trailing_slash() {
 		let url_issuer =

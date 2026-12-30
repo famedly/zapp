@@ -38,4 +38,4 @@ rendered 'image.tag is required' || fail "image: a checkout without one is not r
 render "$chart" 'grants[0].subjct=x'
 rendered 'unknown key "subjct"' || fail "grants: an unknown key is not refused"
 render "$chart" 'grants[0].subject='
-rendered 'subject = ""' || fail "grants: an empty subject does not reach zapp, which refuses it"
+rendered '"subject": ""' || fail "grants: an empty subject does not reach zapp, which refuses it"

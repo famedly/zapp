@@ -172,7 +172,7 @@ collection only deletes accounts that stopped renewing.
 
 ## Garbage collection
 
-An issuer that stops renewing is presumed gone. With a `[gc]` section (in the
+An issuer that stops renewing is presumed gone. With a `gc` section (in the
 chart: `config.gc`), zapp regularly checks every account with `origin` metadata
 in the grants' organisations. Without the section, nothing is collected.
 

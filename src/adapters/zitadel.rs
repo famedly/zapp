@@ -9,35 +9,26 @@ use std::{collections::BTreeMap, time::Duration};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use famedly_zitadel_rust_client::v2::{
-	HEADER_ZITADEL_ORGANIZATION_ID, Zitadel as ClientLibrary,
-	authentication::Token,
-	management::{
-		V1GetProjectByIdResponse, V1Project, V1ProjectNameQuery, V1ProjectQuery, V1ProjectState,
-		V1TextQueryMethod,
-	},
-	users::{
-		self, Details, OrganizationIdQuery, SearchQuery, TextQueryMethod, TypeQuery, UserNameQuery,
-		Userv2Type,
-	},
-};
-use futures::TryStreamExt as _;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::{Method, StatusCode};
-use reqwest_middleware::ClientWithMiddleware;
 use serde::{
 	Deserialize, Serialize,
 	de::{DeserializeOwned, IgnoredAny},
 };
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::Mutex;
 use url::Url;
 
 use crate::{
+	adapters::http_client,
 	config::ZitadelConfig,
 	domain::ports::{Credential, CredentialType, Project, User, UserState, Zitadel},
 };
 
-/// Page size for management API list calls.
+const ORGANIZATION_HEADER: &str = "x-zitadel-orgid";
+
+/// Page size for list calls.
 const PAGE_SIZE: usize = 100;
 
 /// A non-success answer from Zitadel, kept typed so callers can react to
@@ -110,65 +101,159 @@ fn parse_time(rfc3339: &str) -> Option<OffsetDateTime> {
 	OffsetDateTime::parse(rfc3339, &Rfc3339).ok()
 }
 
-/// `None` for a user without ID, which Zitadel never returns.
-fn to_user(user: &users::User) -> Option<User> {
-	let details = user.details();
-	Some(User {
-		id: user.user_id()?.clone(),
-		username: user.username().cloned().unwrap_or_default(),
-		is_machine: user.machine().is_some(),
-		state: match user.state() {
-			Some(users::UserState::Active) => UserState::Active,
-			Some(users::UserState::Inactive) => UserState::Inactive,
-			Some(users::UserState::Locked) => UserState::Locked,
-			_ => UserState::Other,
-		},
-		org_id: details.and_then(Details::resource_owner).cloned(),
-		created_at: details.and_then(Details::creation_date).and_then(|date| parse_time(date)),
-	})
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiUser {
+	user_id: String,
+	#[serde(default)]
+	username: String,
+	#[serde(default)]
+	state: String,
+	/// Only service accounts have it.
+	machine: Option<IgnoredAny>,
+	#[serde(default)]
+	details: UserDetails,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UserDetails {
+	resource_owner: Option<String>,
+	creation_date: Option<String>,
+}
+
+impl From<ApiUser> for User {
+	fn from(user: ApiUser) -> Self {
+		Self {
+			id: user.user_id,
+			username: user.username,
+			is_machine: user.machine.is_some(),
+			state: match user.state.as_str() {
+				"USER_STATE_ACTIVE" => UserState::Active,
+				"USER_STATE_INACTIVE" => UserState::Inactive,
+				"USER_STATE_LOCKED" => UserState::Locked,
+				_ => UserState::Other,
+			},
+			org_id: user.details.resource_owner,
+			created_at: user.details.creation_date.as_deref().and_then(parse_time),
+		}
+	}
+}
+
+#[derive(Deserialize)]
+struct ApiProject {
+	id: String,
+	#[serde(default)]
+	name: String,
+	#[serde(default)]
+	state: String,
+}
+
+impl From<ApiProject> for Project {
+	fn from(ApiProject { id, name, state }: ApiProject) -> Self {
+		Self { id, name, active: state == "PROJECT_STATE_ACTIVE" }
+	}
+}
+
+/// The key file Zitadel makes for a service user.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeyFile {
+	key_id: String,
+	key: String,
+	user_id: String,
+}
+
+struct AccessToken {
+	token: String,
+	renew_at: OffsetDateTime,
 }
 
 pub struct ZitadelClient {
-	library: ClientLibrary,
-	/// Separate token holder for the requests made without the client
-	/// library (which hides HTTP status codes zapp needs to react to); it
-	/// authenticates with the same service user key.
-	token: Token,
-	http: ClientWithMiddleware,
+	http: reqwest::Client,
 	url: Url,
+	key_id: String,
+	key: EncodingKey,
+	user_id: String,
+	token: Mutex<Option<AccessToken>>,
 }
 
 impl ZitadelClient {
 	/// Connects to Zitadel, authenticating as the configured service user.
 	/// Fails fast if the key file is unusable or Zitadel is unreachable.
 	pub async fn new(config: &ZitadelConfig) -> anyhow::Result<Self> {
-		let http = reqwest_middleware::ClientBuilder::new(
-			reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?,
-		)
-		.build();
-		let library =
-			ClientLibrary::new(http.clone(), config.url.clone(), config.key_file.clone(), None)
-				.await
-				.with_context(|| format!("authenticating against Zitadel at {}", config.url))?;
-		let token = Token::new(config.url.clone(), &config.key_file, http.clone(), None, None)
+		let path = config.key_file.display();
+		let raw = std::fs::read(&config.key_file).with_context(|| format!("reading {path}"))?;
+		let KeyFile { key_id, key, user_id } = serde_json::from_slice(&raw)
+			.with_context(|| format!("{path} is not a service user's key file"))?;
+		let client = Self {
+			http: http_client().timeout(Duration::from_secs(30)).build()?,
+			url: config.url.clone(),
+			key_id,
+			key: EncodingKey::from_rsa_pem(key.as_bytes())
+				.with_context(|| format!("reading the private key in {path}"))?,
+			user_id,
+			token: Mutex::default(),
+		};
+		client
+			.access_token()
 			.await
 			.with_context(|| format!("authenticating against Zitadel at {}", config.url))?;
-		Ok(Self { library, token, http, url: config.url.clone() })
+		Ok(client)
+	}
+
+	/// The current access token, or a new one for a JWT signed with the service
+	/// user's key (RFC 7523).
+	async fn access_token(&self) -> anyhow::Result<String> {
+		#[derive(Deserialize)]
+		struct Issued {
+			access_token: String,
+			expires_in: u32,
+		}
+
+		// Held while asking, so concurrent requests ask once.
+		let mut current = self.token.lock().await;
+		let now = OffsetDateTime::now_utc();
+		if let Some(AccessToken { token, renew_at }) = &*current
+			&& now < *renew_at
+		{
+			return Ok(token.clone());
+		}
+
+		let mut header = Header::new(Algorithm::RS256);
+		header.kid = Some(self.key_id.clone());
+		let claims = json!({
+			"iss": self.user_id,
+			"sub": self.user_id,
+			"aud": self.url.as_str().trim_end_matches('/'),
+			"iat": now.unix_timestamp(),
+			"exp": now.unix_timestamp() + 5 * 60,
+		});
+		let assertion = jsonwebtoken::encode(&header, &claims, &self.key)?;
+		let issued: Issued = send(self.http.post(self.url.join("oauth/v2/token")?).form(&[
+			("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+			("scope", "openid urn:zitadel:iam:org:project:id:zitadel:aud"),
+			("assertion", &assertion),
+		]))
+		.await?;
+
+		// A minute early, or halfway for a short-lived one, so that it never
+		// expires on the way.
+		let valid_for = Duration::from_secs(issued.expires_in.into());
+		let renew_at = now + valid_for.saturating_sub(Duration::from_secs(60)).max(valid_for / 2);
+		let token = issued.access_token;
+		*current = Some(AccessToken { token: token.clone(), renew_at });
+		Ok(token)
 	}
 
 	async fn list_users(
 		&self,
 		org_id: &str,
-		queries: Vec<SearchQuery>,
+		queries: serde_json::Value,
 	) -> anyhow::Result<Vec<User>> {
-		let users: Vec<users::User> = self
-			.library
-			.list_users(Some(org_id.to_string()), None, None, Some(queries))
-			.context("listing users")?
-			.try_collect()
-			.await
-			.context("listing users")?;
-		Ok(users.iter().filter_map(to_user).collect())
+		let users: Vec<ApiUser> =
+			self.list_paged("v2/users", org_id, queries).await.context("listing users")?;
+		Ok(users.into_iter().map(User::from).collect())
 	}
 
 	/// Reactivates or unlocks what is at `path`; fine if a concurrent request
@@ -200,22 +285,24 @@ impl ZitadelClient {
 			.map(drop)
 	}
 
-	/// Collects every page of a management API `_search` endpoint.
+	/// Collects every page of what matches all `queries` at `path`.
 	async fn list_paged<T: DeserializeOwned>(
 		&self,
 		path: &str,
 		org_id: &str,
+		queries: serde_json::Value,
 	) -> anyhow::Result<Vec<T>> {
 		let mut all = Vec::new();
 		let mut offset = 0usize;
 		loop {
 			let page: Listing<T> = self
-				.call(
+				.request(
 					Method::POST,
 					path,
-					org_id,
+					Some(org_id),
 					Some(json!({
 						"query": { "offset": offset.to_string(), "limit": PAGE_SIZE, "asc": true },
+						"queries": &queries,
 					})),
 				)
 				.await?;
@@ -269,22 +356,28 @@ impl ZitadelClient {
 		let mut request = self
 			.http
 			.request(method, url)
-			.bearer_auth(self.token.token().await.context("refreshing Zitadel access token")?);
+			.bearer_auth(self.access_token().await.context("refreshing Zitadel access token")?);
 		if let Some(org_id) = org_id {
-			request = request.header(HEADER_ZITADEL_ORGANIZATION_ID, org_id);
+			request = request.header(ORGANIZATION_HEADER, org_id);
 		}
 		if let Some(body) = &body {
 			request = request.json(body);
 		}
-		let response = request.send().await?;
-		let status = response.status();
-		let text = response.text().await?;
-		if !status.is_success() {
-			return Err(HttpError { status, body: text }.into());
-		}
-		let text = if text.trim().is_empty() { "null" } else { text.as_str() };
-		serde_json::from_str(text).context("parsing Zitadel response")
+		send(request).await
 	}
+}
+
+/// Sends `request` and parses the response. Non-success answers surface as
+/// [`HttpError`].
+async fn send<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> anyhow::Result<T> {
+	let response = request.send().await?;
+	let status = response.status();
+	let text = response.text().await?;
+	if !status.is_success() {
+		return Err(HttpError { status, body: text }.into());
+	}
+	let text = if text.trim().is_empty() { "null" } else { text.as_str() };
+	serde_json::from_str(text).context("parsing Zitadel response")
 }
 
 #[async_trait]
@@ -304,10 +397,8 @@ impl Zitadel for ZitadelClient {
 	}
 
 	async fn find_user(&self, org_id: &str, name: &str) -> anyhow::Result<Option<User>> {
-		let query =
-			UserNameQuery::new(name.to_string()).with_method(TextQueryMethod::EqualsIgnoreCase);
-		let users =
-			self.list_users(org_id, vec![SearchQuery::new().with_user_name_query(query)]).await?;
+		let query = json!({ "userName": name, "method": "TEXT_QUERY_METHOD_EQUALS_IGNORE_CASE" });
+		let users = self.list_users(org_id, json!([{ "userNameQuery": query }])).await?;
 		// Never adopt anything we did not ask for.
 		Ok(users
 			.into_iter()
@@ -316,11 +407,10 @@ impl Zitadel for ZitadelClient {
 	}
 
 	async fn list_service_accounts(&self, org_id: &str) -> anyhow::Result<Vec<User>> {
-		let queries = vec![
-			SearchQuery::new().with_type_query(TypeQuery::new(Userv2Type::Machine)),
-			SearchQuery::new()
-				.with_organization_id_query(OrganizationIdQuery::new(org_id.to_string())),
-		];
+		let queries = json!([
+			{ "typeQuery": { "type": "TYPE_MACHINE" } },
+			{ "organizationIdQuery": { "organizationId": org_id } },
+		]);
 		let mut users = self.list_users(org_id, queries).await?;
 		users.retain(|user| user.is_machine);
 		Ok(users)
@@ -339,16 +429,15 @@ impl Zitadel for ZitadelClient {
 	}
 
 	async fn deactivate_user(&self, user_id: &str) -> anyhow::Result<()> {
-		self.library
-			.deactivate_user(user_id)
+		let path = format!("v2/users/{user_id}/deactivate");
+		self.request::<IgnoredAny>(Method::POST, &path, None, Some(json!({})))
 			.await
 			.with_context(|| format!("deactivating service account {user_id}"))?;
 		Ok(())
 	}
 
 	async fn delete_user(&self, user_id: &str) -> anyhow::Result<()> {
-		self.library
-			.delete_user(user_id)
+		self.request::<IgnoredAny>(Method::DELETE, &format!("v2/users/{user_id}"), None, None)
 			.await
 			.with_context(|| format!("deleting service account {user_id}"))?;
 		Ok(())
@@ -361,7 +450,11 @@ impl Zitadel for ZitadelClient {
 		user_id: &str,
 	) -> anyhow::Result<BTreeMap<String, String>> {
 		let entries: Vec<MetadataEntry> = self
-			.list_paged(&format!("users/{user_id}/metadata/_search"), org_id)
+			.list_paged(
+				&format!("management/v1/users/{user_id}/metadata/_search"),
+				org_id,
+				json!([]),
+			)
 			.await
 			.with_context(|| format!("listing metadata of service account {user_id}"))?;
 		Ok(entries
@@ -380,8 +473,9 @@ impl Zitadel for ZitadelClient {
 		key: &str,
 		value: &str,
 	) -> anyhow::Result<()> {
-		self.library
-			.set_user_metadata(user_id, key, value, Some(org_id.to_string()))
+		let path = format!("users/{user_id}/metadata/{key}");
+		let body = json!({ "value": BASE64_STANDARD.encode(value) });
+		self.call::<IgnoredAny>(Method::POST, &path, org_id, Some(body))
 			.await
 			.with_context(|| format!("setting metadata of service account {user_id}"))?;
 		Ok(())
@@ -409,36 +503,26 @@ impl Zitadel for ZitadelClient {
 	}
 
 	async fn find_project(&self, org_id: &str, name: &str) -> anyhow::Result<Option<Project>> {
-		let query = V1ProjectQuery::new().with_name_query(
-			V1ProjectNameQuery::new()
-				.with_name(name.to_string())
-				.with_method(V1TextQueryMethod::EqualsIgnoreCase),
-		);
-		let projects: Vec<V1Project> = self
-			.library
-			.list_projects(Some(org_id.to_string()), None, Some(vec![query]))
-			.context("searching existing projects")?
-			.try_collect()
+		let query = json!({ "name": name, "method": "TEXT_QUERY_METHOD_EQUALS_IGNORE_CASE" });
+		let projects: Vec<ApiProject> = self
+			.list_paged("management/v1/projects/_search", org_id, json!([{ "nameQuery": query }]))
 			.await
 			.context("searching existing projects")?;
 		// Never adopt anything we did not ask for.
-		Ok(projects.iter().find_map(|project| {
-			let found = project.name().filter(|found| found.eq_ignore_ascii_case(name))?;
-			Some(Project {
-				id: project.id()?.clone(),
-				name: found.clone(),
-				active: matches!(project.state(), Some(V1ProjectState::Active)),
-			})
-		}))
+		Ok(projects
+			.into_iter()
+			.find(|project| project.name.eq_ignore_ascii_case(name))
+			.map(Project::from))
 	}
 
 	async fn is_project_active(&self, org_id: &str, project_id: &str) -> anyhow::Result<bool> {
+		#[derive(Deserialize)]
+		struct Found {
+			project: ApiProject,
+		}
 		let path = format!("projects/{project_id}");
-		match self.call::<V1GetProjectByIdResponse>(Method::GET, &path, org_id, None).await {
-			Ok(response) => Ok(matches!(
-				response.project().and_then(V1Project::state),
-				Some(V1ProjectState::Active)
-			)),
+		match self.call::<Found>(Method::GET, &path, org_id, None).await {
+			Ok(found) => Ok(Project::from(found.project).active),
 			Err(e) if has_status(&e, StatusCode::NOT_FOUND) => Ok(false),
 			Err(e) => Err(e.context(format!("looking up project {project_id}"))),
 		}
@@ -527,8 +611,13 @@ impl Zitadel for ZitadelClient {
 	async fn delete_expired_credentials(&self, org_id: &str, user_id: &str) -> anyhow::Result<()> {
 		let now = OffsetDateTime::now_utc();
 		for kind in ["pats", "keys"] {
-			let credentials: Vec<Expiring> =
-				self.list_paged(&format!("users/{user_id}/{kind}/_search"), org_id).await?;
+			let credentials: Vec<Expiring> = self
+				.list_paged(
+					&format!("management/v1/users/{user_id}/{kind}/_search"),
+					org_id,
+					json!([]),
+				)
+				.await?;
 			for credential in credentials {
 				if credential
 					.expiration_date
@@ -553,7 +642,11 @@ impl Zitadel for ZitadelClient {
 		let mut newest = None;
 		for kind in ["pats", "keys"] {
 			let credentials: Vec<Dated> = self
-				.list_paged(&format!("users/{user_id}/{kind}/_search"), org_id)
+				.list_paged(
+					&format!("management/v1/users/{user_id}/{kind}/_search"),
+					org_id,
+					json!([]),
+				)
 				.await
 				.with_context(|| format!("listing {kind}"))?;
 			for credential in credentials {
